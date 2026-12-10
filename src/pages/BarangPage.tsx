@@ -1,0 +1,872 @@
+import { useEffect, useState } from 'preact/hooks';
+import { db } from '../lib/db';
+import { getAllProductStocks, logAudit, recordQuickAudit, sortBatchesFEFO } from '../lib/ledger';
+import { fullSync } from '../lib/sync';
+import { daysUntil, formatDate, formatDateTimeFull, formatQty, formatRibuan, formatRupiah, newId, parseRibuan } from '../lib/format';
+import type { Category, Product, ProductBarcode, ProductUnit, StockBatch, StockMovement, Unit, User } from '../types/models';
+import { isOwner } from '../stores/auth';
+import { Icon } from '../components/Icon';
+import { BarcodeLabelModal } from '../components/BarcodeLabelModal';
+import { Scanner } from '../components/Scanner';
+
+interface BarangPageProps {
+  user: User;
+  adminMode?: boolean;
+}
+
+type FilterMode = 'all' | 'low' | 'expiry' | 'zero' | 'unpriced';
+
+export function BarangPage({ user, adminMode = false }: BarangPageProps) {
+  const owner = isOwner(user);
+  const canCrud = adminMode && owner;
+  const [products, setProducts] = useState<Product[]>([]);
+  const [barcodes, setBarcodes] = useState<ProductBarcode[]>([]);
+  const [productUnits, setProductUnits] = useState<ProductUnit[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [units, setUnits] = useState<Unit[]>([]);
+  const [batches, setBatches] = useState<StockBatch[]>([]);
+  const [users, setUsers] = useState<User[]>([]);
+  const [lastMoveMap, setLastMoveMap] = useState<Record<string, StockMovement>>({});
+  const [unresolvedLossIds, setUnresolvedLossIds] = useState<Set<string>>(new Set());
+  const [stockMap, setStockMap] = useState<Record<string, number>>({});
+  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState<FilterMode>('all');
+
+  const [stockCardProduct, setStockCardProduct] = useState<Product | null>(null);
+  const [movements, setMovements] = useState<StockMovement[]>([]);
+  const [auditStatus, setAuditStatus] = useState<'sesuai' | 'hilang'>('sesuai');
+  const [auditLostQty, setAuditLostQty] = useState('');
+  const [auditNote, setAuditNote] = useState('');
+  const [auditError, setAuditError] = useState('');
+  const [auditSaving, setAuditSaving] = useState(false);
+
+  const [editing, setEditing] = useState<Product | null>(null);
+  const [showForm, setShowForm] = useState(false);
+  const [formName, setFormName] = useState('');
+  const [formSku, setFormSku] = useState('');
+  const [formBrand, setFormBrand] = useState('');
+  const [formCatId, setFormCatId] = useState('');
+  const [formUnitId, setFormUnitId] = useState('');
+  const [formBuyPrice, setFormBuyPrice] = useState('0');
+  const [formSellPrice, setFormSellPrice] = useState('0');
+  const [formBulkUnitId, setFormBulkUnitId] = useState('');
+  const [formBulkBuyPrice, setFormBulkBuyPrice] = useState('');
+  const [formBulkSellPrice, setFormBulkSellPrice] = useState('');
+  const [formMinStock, setFormMinStock] = useState('5');
+  const [formNewBarcode, setFormNewBarcode] = useState('');
+
+  const [labelTarget, setLabelTarget] = useState<{
+    name: string; barcode: string; sellPrice: number; unitName: string;
+  } | null>(null);
+  const [scanningBarang, setScanningBarang] = useState(false);
+  const [scanResult, setScanResult] = useState<{ product: Product; stock: number } | null>(null);
+
+  const loadData = async () => {
+    const [p, b, c, u, s, sb, us, pu, allMovs] = await Promise.all([
+      db.products.filter((x) => x.active).toArray(),
+      db.product_barcodes.toArray(),
+      db.categories.toArray(),
+      db.units.toArray(),
+      getAllProductStocks(),
+      db.stock_batches.filter((x) => x.qty_remaining_base > 0).toArray(),
+      db.users.toArray(),
+      db.product_units.toArray(),
+      db.stock_movements.toArray(),
+    ]);
+    const latestMoves: Record<string, StockMovement> = {};
+    const unresolvedLosses = new Set<string>();
+    for (const m of allMovs) {
+      const cur = latestMoves[m.product_id];
+      if (!cur || m.created_at > cur.created_at) {
+        latestMoves[m.product_id] = m;
+      }
+      if (m.ref_type === 'kehilangan' && m.resolved === false) {
+        unresolvedLosses.add(m.product_id);
+      }
+    }
+    p.sort((a, b) =>
+      a.name.trim().localeCompare(b.name.trim(), 'id', { sensitivity: 'base', numeric: true })
+    );
+    setProducts(p); setBarcodes(b); setCategories(c); setUnits(u); setStockMap(s); setBatches(sb); setUsers(us); setProductUnits(pu); setLastMoveMap(latestMoves); setUnresolvedLossIds(unresolvedLosses);
+  };
+
+  useEffect(() => {
+    loadData();
+    const onSynced = () => { loadData(); };
+    window.addEventListener('serbabaking:synced', onSynced);
+    return () => window.removeEventListener('serbabaking:synced', onSynced);
+  }, []);
+
+  const unitMap = new Map(units.map((u) => [u.id, u]));
+  const catMap = new Map(categories.map((c) => [c.id, c]));
+  const userMap = new Map(users.map((u) => [u.id, u]));
+  userMap.set(user.id, user);
+
+  const openStockCard = async (p: Product) => {
+    setStockCardProduct(p);
+    setAuditStatus('sesuai');
+    setAuditLostQty('');
+    setAuditNote('');
+    setAuditError('');
+    const movs = await db.stock_movements
+      .where('product_id').equals(p.id).reverse().sortBy('created_at');
+    setMovements(movs.reverse());
+  };
+
+  const handleQuickAudit = async (e: Event) => {
+    e.preventDefault();
+    if (!stockCardProduct) return;
+    const lostNum = auditStatus === 'hilang' ? parseFloat(auditLostQty) : 0;
+    if (auditStatus === 'hilang' && (isNaN(lostNum) || lostNum <= 0)) {
+      setAuditError('Masukkan jumlah barang yang hilang (> 0)');
+      return;
+    }
+    setAuditSaving(true);
+    setAuditError('');
+    try {
+      await recordQuickAudit({
+        productId: stockCardProduct.id,
+        status: auditStatus,
+        lostQty: lostNum,
+        note: auditNote,
+        userId: user.id,
+      });
+      await loadData();
+      const updated = await db.products.get(stockCardProduct.id);
+      if (updated) await openStockCard(updated);
+    } catch (err) {
+      setAuditError((err as Error).message);
+    } finally {
+      setAuditSaving(false);
+    }
+  };
+
+  const openCreate = () => {
+    setEditing(null);
+    setFormName(''); setFormSku('SBM-' + Date.now().toString().slice(-4));
+    setFormBrand(''); setFormCatId(categories[0]?.id ?? '');
+    setFormUnitId(units[0]?.id ?? ''); setFormBuyPrice('');
+    setFormSellPrice('');
+    setFormBulkUnitId(''); setFormBulkBuyPrice(''); setFormBulkSellPrice('');
+    setFormMinStock('5'); setFormNewBarcode('2000' + Date.now().toString().slice(-9));
+    setShowForm(true);
+  };
+
+  const openEdit = (p: Product) => {
+    const bulk = productUnits.find((pu) => pu.product_id === p.id && pu.factor_to_base > 1);
+    setEditing(p); setFormName(p.name); setFormSku(p.sku);
+    setFormBrand(p.brand); setFormCatId(p.category_id);
+    setFormUnitId(p.base_unit_id);
+    setFormBuyPrice(p.buy_price_last > 0 ? formatRibuan(p.buy_price_last) : '');
+    setFormSellPrice(p.sell_price > 0 ? formatRibuan(p.sell_price) : '');
+    setFormBulkUnitId(bulk?.id ?? '');
+    setFormBulkBuyPrice(bulk?.buy_price && bulk.buy_price > 0 ? formatRibuan(bulk.buy_price) : '');
+    setFormBulkSellPrice(bulk?.sell_price && bulk.sell_price > 0 ? formatRibuan(bulk.sell_price) : '');
+    setFormMinStock(String(p.min_stock)); setFormNewBarcode('');
+    setShowForm(true);
+  };
+
+  const effectiveBuyPrice = owner
+    ? parseRibuan(formBuyPrice)
+    : (editing?.buy_price_last ?? 0);
+  const currentSellPrice = parseRibuan(formSellPrice);
+  const isSellBelowBuy = effectiveBuyPrice > 0 && currentSellPrice > 0 && currentSellPrice < effectiveBuyPrice;
+
+  const bulkBuyNum = parseRibuan(formBulkBuyPrice);
+  const bulkSellNum = parseRibuan(formBulkSellPrice);
+  const isBulkSellBelowBuy = bulkBuyNum > 0 && bulkSellNum > 0 && bulkSellNum < bulkBuyNum;
+
+  const handleSave = async (e: Event) => {
+    e.preventDefault();
+    if (!formName.trim() || isSellBelowBuy || isBulkSellBelowBuy) return;
+    const nowIso = new Date().toISOString();
+    if (editing) {
+      await db.products.update(editing.id, {
+        name: formName.trim(), sku: formSku.trim(), brand: formBrand.trim(),
+        category_id: formCatId, base_unit_id: formUnitId,
+        buy_price_last: owner ? parseRibuan(formBuyPrice) : editing.buy_price_last,
+        sell_price: parseRibuan(formSellPrice),
+        min_stock: Number(formMinStock) || 0,
+        updated_at: nowIso,
+        updated_by: user.id,
+      });
+      if (formBulkUnitId && owner) {
+        await db.product_units.update(formBulkUnitId, {
+          buy_price: bulkBuyNum,
+          sell_price: bulkSellNum,
+        });
+      }
+      if (formNewBarcode.trim()) {
+        await db.product_barcodes.add({
+          id: newId(), product_id: editing.id, barcode: formNewBarcode.trim(),
+          unit_id: formUnitId, qty_per_scan: 1,
+        });
+      }
+      await logAudit({
+        userId: user.id,
+        action: 'edit',
+        entity: 'product',
+        entityId: editing.id,
+        detail: `Edit produk ${formName.trim()} (jual Rp ${formatRibuan(parseRibuan(formSellPrice))})`,
+      });
+    } else {
+      const id = newId();
+      await db.products.add({
+        id, sku: formSku.trim() || 'SBM-' + Date.now().toString().slice(-5),
+        name: formName.trim(), brand: formBrand.trim(), category_id: formCatId,
+        base_unit_id: formUnitId, buy_price_last: parseRibuan(formBuyPrice),
+        sell_price: parseRibuan(formSellPrice), wholesale_price: 0,
+        min_stock: Number(formMinStock) || 5, track_expiry: true, active: true,
+        created_at: nowIso,
+        updated_at: nowIso,
+        updated_by: user.id,
+      });
+      if (formNewBarcode.trim()) {
+        await db.product_barcodes.add({
+          id: newId(), product_id: id, barcode: formNewBarcode.trim(),
+          unit_id: formUnitId, qty_per_scan: 1,
+        });
+      }
+      await logAudit({
+        userId: user.id,
+        action: 'tambah',
+        entity: 'product',
+        entityId: id,
+        detail: `Tambah produk baru ${formName.trim()}`,
+      });
+    }
+    setShowForm(false);
+    await loadData();
+  };
+
+  const handleDeleteProduct = async (p: Product) => {
+    if (!canCrud) return;
+    if (!confirm(`Hapus produk "${p.name}" dari daftar barang aktif?`)) return;
+    await db.products.update(p.id, { active: false, updated_at: new Date().toISOString(), updated_by: user.id });
+    await logAudit({
+      userId: user.id,
+      action: 'hapus',
+      entity: 'product',
+      entityId: p.id,
+      detail: `Hapus produk ${p.name}`,
+    });
+    await loadData();
+    if (navigator.onLine) {
+      fullSync({ push: true }).catch(() => {});
+    }
+  };
+
+  const q = search.trim().toLowerCase();
+  const filtered = products.filter((p) => {
+    const qty = stockMap[p.id] ?? 0;
+    if (filter === 'low' && qty > p.min_stock) return false;
+    if (filter === 'zero' && qty > 0) return false;
+    if (filter === 'unpriced' && p.sell_price > 0) return false;
+    if (filter === 'expiry') {
+      const hasExp = batches.some((b) => {
+        if (b.product_id !== p.id || !b.expiry_date) return false;
+        const d = daysUntil(b.expiry_date);
+        return d !== null && d <= 30;
+      });
+      if (!hasExp) return false;
+    }
+    if (!q) return true;
+    const pBarcodes = barcodes.filter((b) => b.product_id === p.id).map((b) => b.barcode);
+    return (
+      p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q) ||
+      p.brand.toLowerCase().includes(q) || pBarcodes.some((bc) => bc.toLowerCase().includes(q))
+    );
+  });
+
+  const FILTERS: Array<[FilterMode, string]> = [
+    ['all', 'Semua'], ['unpriced', 'Belum Ada Harga'], ['low', 'Menipis'], ['expiry', 'Kadaluarsa'], ['zero', 'Kosong'],
+  ];
+
+  const handleScanBarang = (code: string) => {
+    const bc = barcodes.find((b) => b.barcode === code);
+    const prod = bc ? products.find((p) => p.id === bc.product_id) : products.find((p) => p.sku === code);
+    setScanningBarang(false);
+    if (prod) setScanResult({ product: prod, stock: stockMap[prod.id] ?? 0 });
+    else alert(`Barcode "${code}" belum terdaftar di Data Barang.`);
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Toolbar: Kiri Cari, Kanan Logo Scan Barcode (+ Tambah jika Admin) */}
+      <div className="sticky top-[calc(3.5rem+env(safe-area-inset-top))] z-20 bg-[#F4F5F7]/95 backdrop-blur-sm -mx-4 px-4 py-2 space-y-2.5">
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1">
+            <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400">
+              <Icon name="search" className="w-4 h-4" />
+            </span>
+            <input
+              type="search" value={search}
+              onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
+              placeholder="Cari nama, SKU, barcode..."
+              className="w-full min-h-[50px] pl-10 pr-3 rounded-2xl bg-white border border-stone-200 text-sm font-medium text-stone-900 shadow-sm focus:outline-none focus:border-amber-600 focus:ring-2 focus:ring-amber-100"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => setScanningBarang((v) => !v)}
+            aria-label="Scan Barcode"
+            title="Scan Barcode"
+            className={`w-[54px] h-[50px] rounded-2xl flex items-center justify-center shrink-0 cursor-pointer transition active:scale-95 shadow-sm ${
+              scanningBarang ? 'bg-rose-600 text-white' : 'text-white'
+            }`}
+            style={scanningBarang ? undefined : { background: 'linear-gradient(135deg,#92400e,#b45309)' }}
+          >
+            <Icon name={scanningBarang ? 'close' : 'barcode'} className="w-6 h-6" />
+          </button>
+          {canCrud && (
+            <button
+              type="button" onClick={openCreate}
+              className="h-[50px] px-3.5 rounded-2xl bg-amber-700 text-white font-bold text-sm flex items-center gap-1.5 shadow-sm active:scale-95 cursor-pointer transition shrink-0"
+            >
+              <Icon name="plus" className="w-4 h-4" />
+              <span>Tambah</span>
+            </button>
+          )}
+        </div>
+
+        {/* Scanner Barcode (tampil saat logo scan di kanan ditekan) */}
+        {scanningBarang && (
+          <div className="bg-white rounded-2xl border border-stone-200 shadow-sm p-3">
+            <Scanner autoStartCamera onScan={handleScanBarang} placeholder="Ketik atau scan barcode / SKU..." />
+          </div>
+        )}
+      </div>
+
+      {/* Filter Chips */}
+      <div className="flex gap-2 no-scrollbar overflow-x-auto pb-1">
+        {FILTERS.map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setFilter(key)}
+            className={`shrink-0 min-h-[34px] px-3.5 rounded-full text-xs font-bold cursor-pointer transition ${
+              filter === key ? 'bg-amber-700 text-white shadow-sm' : 'bg-white border border-stone-200 text-stone-600'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      <p className="text-xs text-stone-500 px-1">{filtered.length} barang ditemukan</p>
+
+      {/* Product Cards */}
+      <div className="space-y-2.5">
+        {filtered.map((p) => {
+          const pBarcodes = barcodes.filter((b) => b.product_id === p.id);
+          const primaryBarcode = pBarcodes[0]?.barcode ?? p.sku;
+          const unitName = unitMap.get(p.base_unit_id)?.name ?? '';
+          const stock = stockMap[p.id] ?? 0;
+          const prodBatches = sortBatchesFEFO(batches.filter((b) => b.product_id === p.id));
+          const nearestExp = prodBatches.find((b) => b.expiry_date)?.expiry_date;
+          const dLeft = daysUntil(nearestExp);
+          const lowStock = stock <= p.min_stock;
+          const bulkUnit = productUnits.find((pu) => pu.product_id === p.id && pu.factor_to_base > 1);
+          const bulkName = bulkUnit ? (unitMap.get(bulkUnit.unit_id)?.name ?? 'dus') : '';
+          const lastMove = lastMoveMap[p.id];
+          const prodUpdatedAt = p.updated_at ?? p.created_at;
+          const useMoveAudit = lastMove && lastMove.created_at > prodUpdatedAt;
+          const lastAuditAt = useMoveAudit ? lastMove.created_at : prodUpdatedAt;
+          const lastAuditUserId = useMoveAudit ? lastMove.created_by : (p.updated_by ?? lastMove?.created_by);
+          const lastAuditUser = lastAuditUserId ? userMap.get(lastAuditUserId) : undefined;
+          const lastAuditActor = lastAuditUser
+            ? `${lastAuditUser.name} (${lastAuditUser.role === 'owner' ? 'Admin' : lastAuditUser.role})`
+            : 'Sistem';
+
+          return (
+            <div key={p.id} className="bg-white rounded-2xl shadow-[0_1px_3px_rgba(0,0,0,0.05)] border border-stone-100 p-4">
+              <div className="flex items-start gap-3">
+                <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                  lowStock ? 'bg-amber-100 text-amber-700' : 'bg-stone-100 text-stone-500'
+                }`}>
+                  <Icon name="package" className="w-5 h-5" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-bold text-sm text-stone-900 leading-snug truncate">{p.name}</div>
+                      <div className="text-[11px] text-stone-500 mt-0.5">
+                        {p.sku}{p.brand ? ` | ${p.brand}` : ''} | {catMap.get(p.category_id)?.name ?? '-'}
+                      </div>
+                      {p.sell_price <= 0 && (
+                        <span className="inline-block mt-1 text-[10px] font-bold bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full">
+                          Harga Belum Diatur
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-right shrink-0">
+                      <span className={`px-2.5 py-1 rounded-full text-xs font-bold inline-block ${
+                        stock <= 0 ? 'bg-rose-100 text-rose-700' : lowStock ? 'bg-amber-100 text-amber-800' : 'bg-emerald-50 text-emerald-700'
+                      }`}>
+                        {formatQty(stock)} {unitName}
+                      </span>
+                      {bulkUnit && bulkUnit.factor_to_base > 1 && (() => {
+                        const fullPacks = Math.floor(stock / bulkUnit.factor_to_base);
+                        const remEcer = Number((stock % bulkUnit.factor_to_base).toFixed(2));
+                        return (
+                          <div className="text-[11px] font-bold text-amber-800 mt-0.5">
+                            {fullPacks} {bulkName}{remEcer > 0 ? ` + ${remEcer} ${unitName}` : ''} (isi {bulkUnit.factor_to_base})
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  </div>
+
+                  {/* Barcode chips berlabel kemasan */}
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {pBarcodes.map((bc) => {
+                      const bcUnitName = unitMap.get(bc.unit_id)?.name ?? unitName;
+                      return (
+                        <span key={bc.id} className="px-2 py-0.5 rounded-lg bg-stone-100 text-stone-700 font-mono text-[11px]">
+                          <span className="font-sans font-semibold text-stone-500">{bcUnitName}: </span>
+                          {bc.barcode}
+                        </span>
+                      );
+                    })}
+                  </div>
+
+                  {/* Rincian harga lengkap: HPP & Jual per kemasan */}
+                  <div className="mt-2.5 rounded-xl bg-stone-50 border border-stone-100 px-3 py-2 text-[11px] text-stone-600 space-y-1">
+                    {bulkUnit && bulkUnit.factor_to_base > 1 && (
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        {owner && (
+                          <span>
+                            HPP {bulkName}:{' '}
+                            <strong className="text-stone-800">
+                              {formatRupiah(bulkUnit.buy_price && bulkUnit.buy_price > 0 ? bulkUnit.buy_price : p.buy_price_last * bulkUnit.factor_to_base)}
+                            </strong>
+                          </span>
+                        )}
+                        <span>
+                          Jual {bulkName}:{' '}
+                          <strong className="text-amber-800">
+                            {formatRupiah(bulkUnit.sell_price && bulkUnit.sell_price > 0 ? bulkUnit.sell_price : p.sell_price * bulkUnit.factor_to_base)}
+                          </strong>
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      {owner && (
+                        <span>
+                          HPP {unitName}: <strong className="text-stone-800">{formatRupiah(p.buy_price_last)}</strong>
+                        </span>
+                      )}
+                      <span>
+                        Jual {unitName}: <strong className="text-amber-800">{formatRupiah(p.sell_price)}</strong>
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="mt-2.5 flex items-center justify-between gap-2">
+                    <div className="text-[10px] text-stone-500">
+                      {prodBatches.length} batch{nearestExp ? ` | Exp: ${formatDate(nearestExp)}${dLeft !== null && dLeft <= 30 ? ` (${dLeft}h)` : ''}` : ''}
+                    </div>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => openStockCard(p)}
+                        className="px-2.5 h-9 rounded-xl bg-teal-50 text-teal-800 text-xs font-bold flex items-center gap-1 active:scale-95 cursor-pointer"
+                        title="Kartu Stok"
+                      >
+                        <Icon name="layers" className="w-3.5 h-3.5" />
+                        <span>Stok</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLabelTarget({ name: p.name, barcode: primaryBarcode, sellPrice: p.sell_price, unitName })}
+                        className="w-9 h-9 rounded-xl bg-stone-100 flex items-center justify-center text-stone-600 active:scale-95 cursor-pointer"
+                        aria-label="Cetak label"
+                      >
+                        <Icon name="printer" className="w-4 h-4" />
+                      </button>
+                      {canCrud && (
+                        <>
+                          <button
+                            type="button" onClick={() => openEdit(p)}
+                            className="w-9 h-9 rounded-xl bg-stone-100 flex items-center justify-center text-stone-600 active:scale-95 cursor-pointer"
+                            aria-label="Edit"
+                          >
+                            <Icon name="edit" className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button" onClick={() => handleDeleteProduct(p)}
+                            className="w-9 h-9 rounded-xl bg-rose-50 flex items-center justify-center text-rose-600 active:scale-95 cursor-pointer"
+                            aria-label="Hapus"
+                          >
+                            <Icon name="trash" className="w-4 h-4" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <div className="mt-2 pt-2 border-t border-stone-100 flex items-center justify-between flex-wrap gap-1.5 text-[10px] text-stone-400">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {p.last_audit_status && (
+                        <span
+                          className={`px-2 py-0.5 rounded-full font-bold ${
+                            p.last_audit_status === 'sesuai'
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : 'bg-rose-100 text-rose-700'
+                          }`}
+                        >
+                          {p.last_audit_status === 'sesuai'
+                            ? 'Stok Sesuai'
+                            : `Hilang ${formatQty(p.last_audit_lost_qty ?? 0)} ${unitName}${unresolvedLossIds.has(p.id) ? ' (Belum dipotong)' : ''}`}
+                        </span>
+                      )}
+                      <span>Update: <strong className="text-stone-600">{formatDateTimeFull(lastAuditAt)}</strong></span>
+                    </div>
+                    <span>Oleh: <strong className="text-stone-600">{lastAuditActor}</strong></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Bottom Sheet Form */}
+      {showForm && (
+        <div className="fixed inset-0 z-50 bg-stone-900/60 flex items-end sm:items-center justify-center">
+          <div className="bg-white rounded-t-3xl sm:rounded-2xl w-full max-w-[440px] shadow-2xl max-h-[90dvh] overflow-y-auto">
+            <div className="sticky top-0 bg-white px-5 pt-4 pb-3 border-b border-stone-100">
+              <div className="w-10 h-1 bg-stone-300 rounded-full mx-auto mb-3 sm:hidden" />
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-stone-900">
+                  {editing ? 'Ubah Data Barang' : 'Tambah Barang Baru'}
+                </h3>
+                <button type="button" onClick={() => setShowForm(false)}
+                  className="w-9 h-9 rounded-full bg-stone-100 flex items-center justify-center text-stone-500 cursor-pointer">
+                  <Icon name="close" className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <form onSubmit={handleSave} className="p-5 space-y-3 pb-8">
+              <div>
+                <label className="block text-xs font-bold text-stone-600 mb-1">Nama Barang</label>
+                <input type="text" required value={formName}
+                  onInput={(e) => setFormName((e.target as HTMLInputElement).value)}
+                  className="w-full min-h-[48px] px-4 rounded-2xl bg-stone-50 border border-stone-200 text-base font-semibold focus:outline-none focus:border-amber-600" />
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-bold text-stone-600 mb-1">SKU</label>
+                  <input type="text" value={formSku}
+                    onInput={(e) => setFormSku((e.target as HTMLInputElement).value)}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-stone-50 border border-stone-200 text-sm" />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-stone-600 mb-1">Merek</label>
+                  <input type="text" value={formBrand}
+                    onInput={(e) => setFormBrand((e.target as HTMLInputElement).value)}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-stone-50 border border-stone-200 text-sm" />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-bold text-stone-600 mb-1">Kategori</label>
+                  <select value={formCatId} onChange={(e) => setFormCatId((e.target as HTMLSelectElement).value)}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-stone-50 border border-stone-200 text-sm">
+                    {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-stone-600 mb-1">Satuan Dasar</label>
+                  <select value={formUnitId} onChange={(e) => setFormUnitId((e.target as HTMLSelectElement).value)}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-stone-50 border border-stone-200 text-sm">
+                    {units.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                {owner && (
+                  <div>
+                    <label className="block text-[11px] font-bold text-stone-600 mb-1">Harga Beli Eceran (Rp)</label>
+                    <input type="text" inputMode="numeric" value={formBuyPrice} placeholder="0"
+                      onInput={(e) => {
+                        const num = parseRibuan((e.target as HTMLInputElement).value);
+                        setFormBuyPrice(num ? formatRibuan(num) : '');
+                      }}
+                      className="w-full min-h-[44px] px-2.5 rounded-xl bg-stone-50 border border-stone-200 text-sm font-semibold" />
+                  </div>
+                )}
+                <div>
+                  <label className="block text-[11px] font-bold text-stone-600 mb-1">Harga Jual Eceran (Rp)</label>
+                  <input type="text" inputMode="numeric" value={formSellPrice} placeholder="0"
+                    onInput={(e) => {
+                      const num = parseRibuan((e.target as HTMLInputElement).value);
+                      setFormSellPrice(num ? formatRibuan(num) : '');
+                    }}
+                    className="w-full min-h-[44px] px-2.5 rounded-xl bg-stone-50 border border-stone-200 text-sm font-semibold" />
+                </div>
+              </div>
+              {isSellBelowBuy && (
+                <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-700">
+                  Harga jual eceran tidak boleh lebih rendah dari harga beli (Rp {formatRibuan(effectiveBuyPrice)}).
+                </div>
+              )}
+              {formBulkUnitId && owner && (
+                <div className="grid grid-cols-2 gap-2.5 rounded-xl bg-amber-50/70 border border-amber-200 p-2.5">
+                  <div>
+                    <label className="block text-[11px] font-bold text-amber-900 mb-1">Harga Beli Kemasan Besar (Rp)</label>
+                    <input type="text" inputMode="numeric" value={formBulkBuyPrice} placeholder="0"
+                      onInput={(e) => {
+                        const num = parseRibuan((e.target as HTMLInputElement).value);
+                        setFormBulkBuyPrice(num ? formatRibuan(num) : '');
+                      }}
+                      className="w-full min-h-[44px] px-2.5 rounded-xl bg-white border border-amber-200 text-sm font-semibold" />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-amber-900 mb-1">Harga Jual Kemasan Besar (Rp)</label>
+                    <input type="text" inputMode="numeric" value={formBulkSellPrice} placeholder="0"
+                      onInput={(e) => {
+                        const num = parseRibuan((e.target as HTMLInputElement).value);
+                        setFormBulkSellPrice(num ? formatRibuan(num) : '');
+                      }}
+                      className="w-full min-h-[44px] px-2.5 rounded-xl bg-white border border-amber-200 text-sm font-semibold" />
+                  </div>
+                </div>
+              )}
+              {isBulkSellBelowBuy && (
+                <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-700">
+                  Harga jual kemasan besar tidak boleh lebih rendah dari harga beli (Rp {formatRibuan(bulkBuyNum)}).
+                </div>
+              )}
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-bold text-stone-600 mb-1">Stok Minimum</label>
+                  <input type="number" min={0} value={formMinStock}
+                    onInput={(e) => setFormMinStock((e.target as HTMLInputElement).value)}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-stone-50 border border-stone-200" />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-stone-600 mb-1">
+                    {editing ? 'Tambah Barcode' : 'Barcode'}
+                  </label>
+                  <input type="text" value={formNewBarcode}
+                    onInput={(e) => setFormNewBarcode((e.target as HTMLInputElement).value)}
+                    placeholder="Opsional..." className="w-full min-h-[44px] px-3 rounded-xl bg-stone-50 border border-stone-200 font-mono text-sm" />
+                </div>
+              </div>
+              <div className="pt-2 grid grid-cols-2 gap-2.5">
+                <button type="button" onClick={() => setShowForm(false)}
+                  className="min-h-[48px] rounded-2xl bg-stone-100 font-bold text-sm text-stone-700 cursor-pointer">
+                  Batal
+                </button>
+                <button type="submit" disabled={isSellBelowBuy || isBulkSellBelowBuy}
+                  className="min-h-[48px] rounded-2xl bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-sm active:scale-[0.99] cursor-pointer transition">
+                  Simpan
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {scanResult && (
+        <div className="fixed inset-0 z-50 bg-stone-900/60 flex items-end sm:items-center justify-center">
+          <div className="bg-white rounded-t-3xl sm:rounded-2xl w-full max-w-[440px] shadow-2xl p-5 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold text-amber-700 uppercase tracking-wide">Hasil Scan Barang</div>
+                <h3 className="text-base font-extrabold text-stone-900 mt-0.5">{scanResult.product.name}</h3>
+                <div className="text-xs text-stone-400 font-mono mt-0.5">{scanResult.product.sku}</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setScanResult(null)}
+                className="w-9 h-9 rounded-full bg-stone-100 flex items-center justify-center text-stone-500 cursor-pointer"
+              >
+                <Icon name="close" className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 bg-stone-50 rounded-2xl p-3.5">
+              <div>
+                <div className="text-[11px] text-stone-500">Stok Saat Ini</div>
+                <div className={`text-2xl font-extrabold mt-0.5 ${scanResult.stock <= 0 ? 'text-red-600' : scanResult.stock <= scanResult.product.min_stock ? 'text-amber-600' : 'text-emerald-700'}`}>
+                  {formatQty(scanResult.stock)} {unitMap.get(scanResult.product.base_unit_id)?.name ?? 'pcs'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-stone-500">Harga Jual</div>
+                <div className="text-lg font-extrabold text-amber-700 mt-0.5">
+                  {formatRupiah(scanResult.product.sell_price)}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const p = scanResult.product;
+                  const unitName = unitMap.get(p.base_unit_id)?.name ?? 'pcs';
+                  const bc = barcodes.find((b) => b.product_id === p.id)?.barcode ?? p.sku;
+                  setScanResult(null);
+                  setLabelTarget({ name: p.name, barcode: bc, sellPrice: p.sell_price, unitName });
+                }}
+                className="min-h-[46px] rounded-2xl bg-stone-100 text-stone-700 font-bold text-sm flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Icon name="printer" className="w-4 h-4" />
+                <span>Cetak Label</span>
+              </button>
+              {owner && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const p = scanResult.product;
+                    setScanResult(null);
+                    openEdit(p);
+                  }}
+                  className="min-h-[46px] rounded-2xl bg-amber-700 text-white font-bold text-sm flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Icon name="edit" className="w-4 h-4" />
+                  <span>Edit Barang</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {stockCardProduct && (
+        <div className="fixed inset-0 z-50 bg-stone-900/60 flex items-end sm:items-center justify-center">
+          <div className="bg-white rounded-t-3xl sm:rounded-2xl w-full max-w-[440px] shadow-2xl max-h-[90dvh] overflow-y-auto p-5 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-teal-700 uppercase">Kartu Stok & Riwayat</div>
+                <h3 className="text-base font-extrabold text-stone-900">{stockCardProduct.name}</h3>
+                <div className="text-xs text-stone-500">
+                  Stok saat ini: <strong>{formatQty(stockMap[stockCardProduct.id] ?? 0)} {unitMap.get(stockCardProduct.base_unit_id)?.name ?? ''}</strong>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStockCardProduct(null)}
+                className="w-9 h-9 rounded-full bg-stone-100 flex items-center justify-center text-stone-500 cursor-pointer"
+              >
+                <Icon name="close" className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Cek Audit Stok Real — bisa dikerjakan oleh siapa pun */}
+            <form onSubmit={handleQuickAudit} className="bg-stone-50 rounded-2xl p-3.5 space-y-3 border border-stone-200/70">
+              <div className="text-xs font-bold text-stone-800">
+                Cek Audit Stok Real (Sesuai Sistem?)
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => { setAuditStatus('sesuai'); setAuditError(''); }}
+                  className={`min-h-[42px] rounded-xl font-bold text-xs border transition cursor-pointer ${
+                    auditStatus === 'sesuai'
+                      ? 'bg-emerald-600 border-emerald-600 text-white shadow-sm'
+                      : 'bg-white border-stone-200 text-stone-700'
+                  }`}
+                >
+                  Sesuai
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setAuditStatus('hilang'); setAuditError(''); }}
+                  className={`min-h-[42px] rounded-xl font-bold text-xs border transition cursor-pointer ${
+                    auditStatus === 'hilang'
+                      ? 'bg-rose-600 border-rose-600 text-white shadow-sm'
+                      : 'bg-white border-stone-200 text-stone-700'
+                  }`}
+                >
+                  Tidak / Hilang
+                </button>
+              </div>
+
+              {auditStatus === 'hilang' && (
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-[11px] font-bold text-rose-700 mb-1">
+                      Hilang Berapa ({unitMap.get(stockCardProduct.base_unit_id)?.name ?? 'pcs'})?
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0.01"
+                      value={auditLostQty}
+                      onInput={(e) => setAuditLostQty((e.target as HTMLInputElement).value)}
+                      placeholder="Masukkan jumlah hilang..."
+                      className="w-full min-h-[42px] px-3 rounded-xl bg-white border border-rose-300 text-sm font-bold text-rose-800"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    value={auditNote}
+                    onInput={(e) => setAuditNote((e.target as HTMLInputElement).value)}
+                    placeholder="Keterangan kehilangan (opsional)..."
+                    className="w-full min-h-[40px] px-3 rounded-xl bg-white border border-stone-200 text-xs"
+                  />
+                  <div className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                    Laporan hilang dicatat terlebih dahulu tanpa langsung mengurangi stok. Pengurangan stok diproses di menu <strong>Catatan Kehilangan</strong>.
+                  </div>
+                </div>
+              )}
+
+              {auditError && <div className="text-xs text-rose-600 font-semibold">{auditError}</div>}
+
+              <button
+                type="submit"
+                disabled={auditSaving}
+                className={`w-full min-h-[44px] rounded-xl text-white text-xs font-bold cursor-pointer disabled:opacity-50 transition ${
+                  auditStatus === 'hilang' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-teal-700 hover:bg-teal-800'
+                }`}
+              >
+                {auditSaving ? 'Menyimpan...' : 'Simpan Hasil Cek'}
+              </button>
+            </form>
+
+            <div className="space-y-2">
+              <div className="text-xs font-bold text-stone-600">Riwayat Pergerakan ({movements.length})</div>
+              {movements.length === 0 ? (
+                <div className="text-xs text-stone-400 py-4 text-center">Belum ada pergerakan stok.</div>
+              ) : (
+                movements.map((m) => (
+                  <div key={m.id} className="border border-stone-100 rounded-xl p-3 space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-bold text-stone-800">{m.type.toUpperCase()}</span>
+                      {m.ref_type === 'kehilangan' && m.resolved === false ? (
+                        <span className="font-extrabold text-amber-700">
+                          -{formatQty(m.reported_qty ?? 0)} (Menunggu)
+                        </span>
+                      ) : m.ref_type === 'quick_audit' ? (
+                        <span className="font-extrabold text-emerald-700">Sesuai</span>
+                      ) : (
+                        <span className={`font-extrabold ${m.qty_base >= 0 ? 'text-emerald-700' : 'text-rose-600'}`}>
+                          {m.qty_base > 0 ? '+' : ''}{formatQty(m.qty_base)}
+                        </span>
+                      )}
+                    </div>
+                    {m.reason && <div className="text-[11px] text-stone-600">{m.reason}</div>}
+                    <div className="flex items-center justify-between text-[10px] text-stone-400 pt-1">
+                      <span>Pelaku: <strong className="text-stone-600">{userMap.get(m.created_by)?.name ?? m.created_by}</strong></span>
+                      <span className="font-mono">{formatDateTimeFull(m.created_at)}</span>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <BarcodeLabelModal
+        open={labelTarget !== null} onClose={() => setLabelTarget(null)}
+        productName={labelTarget?.name ?? ''} barcode={labelTarget?.barcode ?? ''}
+        sellPrice={labelTarget?.sellPrice ?? 0} unitName={labelTarget?.unitName ?? ''}
+      />
+    </div>
+  );
+}

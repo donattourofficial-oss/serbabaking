@@ -1,0 +1,74 @@
+/**
+ * seed.ts
+ * Hanya mengisi master data minimal saat pertama kali app dibuka:
+ * - Kategori produk
+ * - Satuan
+ * - Pengaturan toko
+ *
+ * TIDAK ada produk dummy, stok dummy, atau transaksi dummy.
+ * Semua data nyata diinput dari aplikasi.
+ */
+
+import { db } from './db';
+import type { SettingItem } from '../types/models';
+
+const DEFAULT_SETTINGS: SettingItem[] = [
+  { key: 'store_name',          value: 'Serba Baking Mitarasa' },
+  { key: 'store_address',       value: '' },
+  { key: 'store_phone',         value: '' },
+  { key: 'receipt_footer',      value: 'Terima kasih telah berbelanja di Serba Baking Mitarasa' },
+  { key: 'expiry_warning_days', value: '30' },
+  { key: 'currency',            value: 'IDR' },
+  { key: 'tax_percent',         value: '0' },
+];
+
+export async function ensureSeedData(): Promise<void> {
+  // Bersihkan data dummy lama sekali saja jika belum pernah clean slate
+  const cleanFlag = await db.settings.get('clean_slate_v1');
+  if (!cleanFlag) {
+    await db.transaction(
+      'rw',
+      [
+        db.products,
+        db.product_barcodes,
+        db.product_units,
+        db.stock_batches,
+        db.stock_movements,
+        db.receipts,
+        db.receipt_items,
+        db.sales,
+        db.sale_items,
+        db.suppliers,
+        db.customers,
+        db.audit_logs,
+        db.settings,
+      ],
+      async () => {
+        await db.products.clear();
+        await db.product_barcodes.clear();
+        await db.product_units.clear();
+        await db.stock_batches.clear();
+        await db.stock_movements.clear();
+        await db.receipts.clear();
+        await db.receipt_items.clear();
+        await db.sales.clear();
+        await db.sale_items.clear();
+        await db.suppliers.clear();
+        await db.customers.clear();
+        await db.audit_logs.clear();
+        await db.settings.put({ key: 'clean_slate_v1', value: 'true' });
+      }
+    );
+  }
+
+  // Cek apakah master data sudah ada
+  // Pastikan semua settings ada
+  for (const s of DEFAULT_SETTINGS) {
+    const existing = await db.settings.get(s.key);
+    if (!existing) {
+      await db.settings.put(s);
+    }
+  }
+
+  // Sinkronisasi Supabase dijalankan non-blocking oleh App.tsx setelah UI siap
+}

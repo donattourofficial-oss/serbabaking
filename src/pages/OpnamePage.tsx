@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'preact/hooks';
 import { db } from '../lib/db';
+import { findByBarcode } from '../lib/barcode';
 import { adjustStock, getAllProductStocks } from '../lib/ledger';
 import { formatQty } from '../lib/format';
-import type { Product, ProductBarcode, Unit, User } from '../types/models';
+import type { Product, Unit, User } from '../types/models';
 import { isOwner } from '../stores/auth';
 import { Icon } from '../components/Icon';
 import { Scanner } from '../components/Scanner';
@@ -22,7 +23,6 @@ interface OpnameLine {
 export function OpnamePage({ user }: OpnamePageProps) {
   const owner = isOwner(user);
   const [products, setProducts] = useState<Product[]>([]);
-  const [barcodes, setBarcodes] = useState<ProductBarcode[]>([]);
   const [units, setUnits] = useState<Unit[]>([]);
   const [stockMap, setStockMap] = useState<Record<string, number>>({});
 
@@ -34,14 +34,12 @@ export function OpnamePage({ user }: OpnamePageProps) {
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; message: string } | null>(null);
 
   const loadData = async () => {
-    const [p, b, u, s] = await Promise.all([
+    const [p, u, s] = await Promise.all([
       db.products.filter((x) => x.active).toArray(),
-      db.product_barcodes.toArray(),
       db.units.toArray(),
       getAllProductStocks(),
     ]);
     setProducts(p);
-    setBarcodes(b);
     setUnits(u);
     setStockMap(s);
   };
@@ -52,12 +50,12 @@ export function OpnamePage({ user }: OpnamePageProps) {
 
   const unitMap = new Map(units.map((u) => [u.id, u]));
 
-  const handleScan = (code: string) => {
+  const handleScan = async (code: string) => {
     setScanning(false);
     setFeedback(null);
-    const bc = barcodes.find((b) => b.barcode === code);
-    const prod = bc
-      ? products.find((p) => p.id === bc.product_id)
+    const match = await findByBarcode(code);
+    const prod = match
+      ? products.find((p) => p.id === match.product.id) ?? match.product
       : products.find((p) => p.sku === code);
     if (!prod) {
       setFeedback({ type: 'err', message: `Barcode "${code}" belum terdaftar di Data Barang.` });

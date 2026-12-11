@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { BarcodeDetector as WasmBarcodeDetector } from 'barcode-detector/ponyfill';
 import { Icon } from './Icon';
+import { gtinChecksumOk } from '../lib/barcode';
 
 interface ScannerProps {
   onScan: (barcode: string) => void;
@@ -10,7 +11,7 @@ interface ScannerProps {
 }
 
 interface BarcodeDetectorLike {
-  detect: (source: ImageBitmapSource) => Promise<Array<{ rawValue: string }>>;
+  detect: (source: ImageBitmapSource) => Promise<Array<{ rawValue: string; format?: string }>>;
 }
 
 declare global {
@@ -224,22 +225,42 @@ export function Scanner({
         let busy = false;
         let pendingCode = '';
         let pendingTime = 0;
+        let pendingCount = 0;
+        // Tolak bacaan GTIN yang digit pengecek-nya salah (tanda salah baca)
+        const isPlausible = (val: string, fmt?: string) => {
+          const f = fmt ?? '';
+          const check =
+            f === 'ean_13' || f === 'ean_8' || f === 'upc_a' ||
+            (f === 'itf' && val.length === 14) ||
+            (!f && (val.length === 13 || val.length === 14));
+          return check ? gtinChecksumOk(val) : true;
+        };
         const tick = async () => {
           if (cancelled) return;
           if (!busy && video.readyState >= 2) {
             busy = true;
             try {
               const results = await detector.detect(video);
-              const val = results.length > 0 ? results[0].rawValue?.trim() : '';
+              // Pilih bacaan pertama yang lolos validasi (kardus bisa memuat beberapa barcode)
+              const hit = results.find((r) => r.rawValue && isPlausible(r.rawValue.trim(), r.format));
+              const val = hit?.rawValue?.trim() ?? '';
               if (val) {
                 const now = Date.now();
-                // Wajib 2 frame berturut-turut membaca kode yang sama agar tidak salah baca 1 digit
-                if (val === pendingCode && now - pendingTime < 600) {
-                  pendingCode = '';
-                  emitScan(val);
+                const strong = hit?.format === 'ean_13' || hit?.format === 'ean_8' || hit?.format === 'upc_a';
+                const need = strong ? 2 : 3;
+                // Wajib beberapa frame berturut-turut membaca kode yang sama agar tidak salah baca
+                if (val === pendingCode && now - pendingTime < 800) {
+                  pendingCount++;
+                  pendingTime = now;
+                  if (pendingCount >= need) {
+                    pendingCode = '';
+                    pendingCount = 0;
+                    emitScan(val);
+                  }
                 } else {
                   pendingCode = val;
                   pendingTime = now;
+                  pendingCount = 1;
                 }
               }
             } catch {

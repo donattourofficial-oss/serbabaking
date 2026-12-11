@@ -257,6 +257,47 @@ export async function pullProducts(): Promise<void> {
   });
 }
 
+/**
+ * Cari barcode langsung di server (dipakai bila tidak ditemukan di data lokal),
+ * lalu simpan produk/barcode/kemasannya ke lokal agar langsung dikenali.
+ */
+export async function fetchBarcodeFromServer(variants: string[]): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
+  if (variants.length === 0) return false;
+  try {
+    const supabase = getSupabase();
+    const { data: bcs } = await supabase.from('product_barcodes').select('*').in('barcode', variants);
+    if (!bcs || bcs.length === 0) return false;
+    const pids = [...new Set(bcs.map((b: ProductBarcode) => b.product_id))];
+    const { data: prods } = await supabase.from('products').select('*').in('id', pids).eq('active', true);
+    if (!prods || prods.length === 0) return false;
+    const activeIds = prods.map((p: Product) => p.id);
+    const { data: pus } = await supabase.from('product_units').select('*').in('product_id', activeIds);
+
+    const [haveProds, haveBcs, havePus] = await Promise.all([
+      db.products.bulkGet(activeIds),
+      db.product_barcodes.bulkGet(bcs.map((b: ProductBarcode) => b.id)),
+      db.product_units.bulkGet((pus ?? []).map((u: { id: string }) => u.id)),
+    ]);
+    const newProds = prods.filter((_: Product, i: number) => !haveProds[i]);
+    const newBcs = bcs.filter((b: ProductBarcode, i: number) => activeIds.includes(b.product_id) && !haveBcs[i]);
+    const newPus = (pus ?? []).filter((_: unknown, i: number) => !havePus[i]);
+
+    suppressTracking++;
+    try {
+      if (newProds.length) await db.products.bulkPut(newProds as Product[]);
+      if (newBcs.length) await db.product_barcodes.bulkPut(newBcs as ProductBarcode[]);
+      if (newPus.length) await db.product_units.bulkPut(newPus);
+    } finally {
+      suppressTracking--;
+    }
+    return true;
+  } catch (err) {
+    console.warn('[sync] fetchBarcodeFromServer:', err);
+    return false;
+  }
+}
+
 export async function pullSuppliers(): Promise<void> {
   const supabase = getSupabase();
   const { data, error } = await supabase.from('suppliers').select('*');

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { db } from '../lib/db';
+import { findByBarcode } from '../lib/barcode';
 import { formatDateTimeFull, formatQty, formatRupiah } from '../lib/format';
 import type { AuditLog, Product, Sale, StockMovement, Unit, User } from '../types/models';
 import { Icon } from '../components/Icon';
@@ -28,8 +29,8 @@ export function RiwayatPage() {
   const handleScanBarcode = async (rawCode: string) => {
     const code = rawCode.trim();
     if (!code) return;
-    const bc = await db.product_barcodes.where('barcode').equals(code).first();
-    const prod = bc ? await db.products.get(bc.product_id) : undefined;
+    const match = await findByBarcode(code);
+    const prod = match?.product;
     setSearch(prod?.name ?? code);
     setScanning(false);
   };

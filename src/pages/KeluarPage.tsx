@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'preact/hooks';
 import { db } from '../lib/db';
 import { getAllProductStocks, recordOutgoing } from '../lib/ledger';
-import { fullSync } from '../lib/sync';
+import { fullSync, fetchBarcodeFromServer } from '../lib/sync';
+import { findByBarcode, lookupVariants } from '../lib/barcode';
 import { muatDaftarKaryawan, type KaryawanPresensi } from '../lib/presensi-auth';
 import { formatDateTimeFull, formatQty } from '../lib/format';
 import type {
@@ -188,16 +189,21 @@ export function KeluarPage({ user }: KeluarPageProps) {
     const code = rawCode.trim();
     if (!code) return;
 
-    const matched = await db.product_barcodes.where('barcode').equals(code).toArray();
-    for (const bc of matched) {
-      const prod = await db.products.get(bc.product_id);
-      if (prod && prod.active) {
+    let match = await findByBarcode(code);
+    if (!match) {
+      if (await fetchBarcodeFromServer(lookupVariants(code))) match = await findByBarcode(code);
+    }
+    if (match) {
+      const prod = match.product;
+      const bc = match.barcode;
+      const unitId = match.unitId;
+      {
         const pu = await db.product_units
           .where('product_id').equals(prod.id)
-          .filter((u) => u.unit_id === bc.unit_id)
+          .filter((u) => u.unit_id === unitId)
           .first();
-        const factor = bc.unit_id === prod.base_unit_id ? 1 : pu?.factor_to_base ?? bc.qty_per_scan ?? 1;
-        addToCart(prod, bc.unit_id, factor);
+        const factor = unitId === prod.base_unit_id ? 1 : pu?.factor_to_base ?? bc.qty_per_scan ?? 1;
+        addToCart(prod, unitId, factor);
         setScanning(false);
         return;
       }

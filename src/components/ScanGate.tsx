@@ -10,6 +10,8 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { db } from '../lib/db';
+import { findByBarcode, lookupVariants } from '../lib/barcode';
+import { fetchBarcodeFromServer } from '../lib/sync';
 import { formatRibuan, newId, parseRibuan } from '../lib/format';
 import type { Category, Product, ProductBarcode, ProductUnit, Supplier, Unit } from '../types/models';
 import { Scanner } from './Scanner';
@@ -219,7 +221,20 @@ export function ScanGate({ onConfirm, showOwnerPrice = false, userId }: ScanGate
     setScannedCode(code);
 
     // Cari barcode langsung di Dexie agar selalu sinkron (termasuk barcode satuan/dus yang baru disimpan)
-    const matchedBarcodes = await db.product_barcodes.where('barcode').equals(code).toArray();
+    let match = await findByBarcode(code);
+    if (!match && navigator.onLine) {
+      // Belum ada di lokal → cek server dulu agar barang lama tidak terdaftar ganda
+      const found = await fetchBarcodeFromServer(lookupVariants(code));
+      if (found) {
+        match = await findByBarcode(code);
+        const [p, pu] = await Promise.all([
+          db.products.filter((x) => x.active).toArray(),
+          db.product_units.toArray(),
+        ]);
+        setProducts(p); setProductUnits(pu);
+      }
+    }
+    const matchedBarcodes = match ? [match.barcode] : [];
     let bc: ProductBarcode | undefined;
     let prod: Product | null = null;
     for (const candidate of matchedBarcodes) {
@@ -233,14 +248,15 @@ export function ScanGate({ onConfirm, showOwnerPrice = false, userId }: ScanGate
 
     if (bc && prod) {
       // DIKENAL
-      const unit = unitMap.get(bc.unit_id) ?? (await db.units.get(bc.unit_id)) ?? null;
+      const matchedUnitId = match?.unitId ?? bc.unit_id;
+      const unit = unitMap.get(matchedUnitId) ?? (await db.units.get(matchedUnitId)) ?? null;
 
       // Cari faktor konversi
       const pUnit = await db.product_units
         .where('product_id').equals(bc.product_id)
-        .filter((pu) => pu.unit_id === bc.unit_id)
+        .filter((pu) => pu.unit_id === matchedUnitId)
         .first();
-      const factor = pUnit?.factor_to_base ?? 1;
+      const factor = matchedUnitId === prod.base_unit_id ? 1 : (pUnit?.factor_to_base ?? 1);
 
       setFoundProduct(prod);
       setFoundUnit(unit);

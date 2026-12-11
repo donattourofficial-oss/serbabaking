@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { db } from '../lib/db';
+import { findByBarcode } from '../lib/barcode';
 import { getAllProductStocks, recordSale } from '../lib/ledger';
 import { formatDateTime, formatQty, formatRibuan, formatRupiah, makeInvoiceNo, newId, parseRibuan, playBeep } from '../lib/format';
 import type {
@@ -124,9 +125,10 @@ export function KasirPage({ user }: KasirPageProps) {
     });
   };
 
-  const handleScan = (code: string) => {
+  const handleScan = async (code: string) => {
     setScanning(false);
-    const foundBarcode = barcodes.find((b) => b.barcode === code);
+    const match = await findByBarcode(code);
+    const foundBarcode = match ? { ...match.barcode, unit_id: match.unitId } : undefined;
     if (foundBarcode) {
       const product = products.find((p) => p.id === foundBarcode.product_id);
       if (product) {

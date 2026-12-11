@@ -8,6 +8,7 @@ import { isOwner } from '../stores/auth';
 import { Icon } from '../components/Icon';
 import { BarcodeLabelModal } from '../components/BarcodeLabelModal';
 import { Scanner } from '../components/Scanner';
+import { findByBarcode } from '../lib/barcode';
 
 interface BarangPageProps {
   user: User;
@@ -286,9 +287,11 @@ export function BarangPage({ user, adminMode = false }: BarangPageProps) {
     ['all', 'Semua'], ['unpriced', 'Belum Ada Harga'], ['low', 'Menipis'], ['expiry', 'Kadaluarsa'], ['zero', 'Kosong'],
   ];
 
-  const handleScanBarang = (code: string) => {
-    const bc = barcodes.find((b) => b.barcode === code);
-    const prod = bc ? products.find((p) => p.id === bc.product_id) : products.find((p) => p.sku === code);
+  const handleScanBarang = async (code: string) => {
+    const match = await findByBarcode(code);
+    const prod = match
+      ? products.find((p) => p.id === match.product.id) ?? match.product
+      : products.find((p) => p.sku === code);
     setScanningBarang(false);
     if (prod) setScanResult({ product: prod, stock: stockMap[prod.id] ?? 0 });
     else alert(`Barcode "${code}" belum terdaftar di Data Barang.`);

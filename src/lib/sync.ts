@@ -30,6 +30,23 @@ import type {
 
 let pushHadError = false;
 let suppressTracking = 0;
+let lastPushAt = 0;
+
+/**
+ * Transaksi tarik data dari server. Jika ada perubahan lokal yang belum terkirim
+ * (dirty), penarikan DIBATALKAN agar data yang baru disimpan tidak tertimpa/hilang.
+ */
+async function pullTx(tables: any, fn: () => Promise<void>): Promise<void> {
+  await db.transaction('rw', tables, async () => {
+    if (dirty || flushing) return;
+    suppressTracking++;
+    try {
+      await fn();
+    } finally {
+      suppressTracking--;
+    }
+  });
+}
 
 function logPushError(...args: unknown[]): void {
   pushHadError = true;
@@ -63,22 +80,35 @@ export async function pushStockMovements(): Promise<number> {
     .from('stock_movements')
     .upsert(rows, { onConflict: 'id' });
 
+  let syncedRows = unsynced;
   if (error) {
-    logPushError('[sync] pushStockMovements error:', error.message);
-    return 0;
+    console.warn('[sync] pushStockMovements batch error, retrying per-row:', error.message);
+    syncedRows = [];
+    for (let i = 0; i < rows.length; i++) {
+      const { error: rowErr } = await supabase
+        .from('stock_movements')
+        .upsert(rows[i], { onConflict: 'id' });
+      if (rowErr) {
+        logPushError('[sync] pushStockMovements error:', rows[i].id, rowErr.message);
+      } else {
+        syncedRows.push(unsynced[i]);
+      }
+    }
   }
+
+  if (syncedRows.length === 0) return 0;
 
   // Tandai sebagai synced di lokal (tanpa memicu pelacak perubahan)
   suppressTracking++;
   try {
     await db.stock_movements.bulkPut(
-      unsynced.map((m) => ({ ...m, synced: true }))
+      syncedRows.map((m) => ({ ...m, synced: true }))
     );
   } finally {
     suppressTracking--;
   }
 
-  return unsynced.length;
+  return syncedRows.length;
 }
 
 export async function pushSales(): Promise<number> {
@@ -179,7 +209,7 @@ export async function pullCategories(): Promise<void> {
     .select('id, name')
     .order('name');
   if (error || !data) return;
-  await db.transaction('rw', db.categories, async () => {
+  await pullTx(db.categories, async () => {
     await db.categories.clear();
     if (data.length > 0) await db.categories.bulkPut(data as Category[]);
   });
@@ -192,7 +222,7 @@ export async function pullUnits(): Promise<void> {
     .select('id, name')
     .order('name');
   if (error || !data) return;
-  await db.transaction('rw', db.units, async () => {
+  await pullTx(db.units, async () => {
     await db.units.clear();
     if (data.length > 0) await db.units.bulkPut(data as Unit[]);
   });
@@ -208,15 +238,16 @@ export async function pullProducts(): Promise<void> {
     .order('name');
   if (pErr || !products) return;
 
-  const { data: barcodes } = await supabase
-    .from('product_barcodes')
-    .select('*');
+  const activeIds = products.map((p: Product) => p.id);
+  const barcodes = activeIds.length > 0
+    ? (await supabase.from('product_barcodes').select('*').in('product_id', activeIds)).data
+    : [];
 
-  const { data: punits } = await supabase
-    .from('product_units')
-    .select('*');
+  const punits = activeIds.length > 0
+    ? (await supabase.from('product_units').select('*').in('product_id', activeIds)).data
+    : [];
 
-  await db.transaction('rw', [db.products, db.product_barcodes, db.product_units], async () => {
+  await pullTx([db.products, db.product_barcodes, db.product_units], async () => {
     await db.products.clear();
     await db.product_barcodes.clear();
     await db.product_units.clear();
@@ -247,7 +278,7 @@ export async function pullStockBatches(): Promise<void> {
     .select('*')
     .gt('qty_remaining_base', 0);
   if (error || !data) return;
-  await db.transaction('rw', db.stock_batches, async () => {
+  await pullTx(db.stock_batches, async () => {
     await db.stock_batches.clear();
     if (data.length > 0) await db.stock_batches.bulkPut(data as StockBatch[]);
   });
@@ -271,7 +302,7 @@ export async function pullSales(limitDays = 90): Promise<void> {
     .select('*')
     .in('sale_id', saleIds);
 
-  await db.transaction('rw', [db.sales, db.sale_items], async () => {
+  await pullTx([db.sales, db.sale_items], async () => {
     await db.sales.clear();
     await db.sale_items.clear();
     if (sales.length > 0) await db.sales.bulkPut(sales as Sale[]);
@@ -297,7 +328,7 @@ export async function pullReceipts(limitDays = 90): Promise<void> {
     .select('*')
     .in('receipt_id', rIds);
 
-  await db.transaction('rw', [db.receipts, db.receipt_items], async () => {
+  await pullTx([db.receipts, db.receipt_items], async () => {
     await db.receipts.clear();
     await db.receipt_items.clear();
     if (receipts.length > 0) await db.receipts.bulkPut(receipts as Receipt[]);
@@ -349,7 +380,7 @@ export async function pullStockMovements(limitDays = 90): Promise<void> {
     if (error) console.warn('[sync] pullStockMovements:', error.message);
     return;
   }
-  await db.transaction('rw', db.stock_movements, async () => {
+  await pullTx(db.stock_movements, async () => {
     const unsyncedLocal = await db.stock_movements.filter((m) => !m.synced).toArray();
     await db.stock_movements.clear();
     if (data.length > 0) {
@@ -423,6 +454,20 @@ export async function pushAllProducts(): Promise<number> {
       unit_id: b.unit_id,
       qty_per_scan: b.qty_per_scan,
     }));
+    const barcodeValues = Array.from(new Set(cleanBcs.map((b) => b.barcode).filter(Boolean)));
+    if (barcodeValues.length > 0) {
+      const localBcIdSet = new Set(cleanBcs.map((b) => b.id));
+      const { data: existingRemote } = await supabase
+        .from('product_barcodes')
+        .select('id, barcode')
+        .in('barcode', barcodeValues);
+      const conflictIds = (existingRemote ?? [])
+        .filter((r: { id: string }) => !localBcIdSet.has(r.id))
+        .map((r: { id: string }) => r.id);
+      if (conflictIds.length > 0) {
+        await supabase.from('product_barcodes').delete().in('id', conflictIds);
+      }
+    }
     const { error: bErr } = await supabase.from('product_barcodes').upsert(cleanBcs, { onConflict: 'id' });
     if (bErr) logPushError('[sync] pushProductBarcodes error:', bErr.message);
   }
@@ -433,7 +478,7 @@ export async function pushAllProducts(): Promise<number> {
       unit_id: u.unit_id,
       factor_to_base: u.factor_to_base,
     }));
-    const { error: uErr } = await supabase.from('product_units').upsert(cleanPus, { onConflict: 'id' });
+    const { error: uErr } = await supabase.from('product_units').upsert(cleanPus, { onConflict: 'product_id,unit_id' });
     if (uErr) logPushError('[sync] pushProductUnits error:', uErr.message);
   }
   return prods.length;
@@ -625,7 +670,7 @@ function savePendingDeletes(p: Record<string, string[]>): void {
 }
 
 function markDirty(): void {
-  if (isPulling || suppressTracking > 0) return;
+  if (suppressTracking > 0) return;
   dirty = true;
   dirtyVersion++;
   window.clearTimeout(flushTimer);
@@ -643,12 +688,12 @@ function setupTracking(): void {
       markDirty();
     });
     table.hook('updating', () => {
-      if (isPulling || suppressTracking > 0) return undefined;
+      if (suppressTracking > 0) return undefined;
       markDirty();
       return name === 'stock_movements' ? { synced: false } : undefined;
     });
     table.hook('deleting', (primKey: unknown) => {
-      if (isPulling || suppressTracking > 0) return;
+      if (suppressTracking > 0) return;
       const pending = loadPendingDeletes();
       (pending[name] ??= []).push(String(primKey));
       savePendingDeletes(pending);
@@ -682,6 +727,7 @@ async function flushPending(): Promise<number> {
   pushHadError = false;
   const versionAtStart = dirtyVersion;
   let pushed = 0;
+  lastPushAt = Date.now();
   try {
     const deletesOk = await processPendingDeletes();
     pushed = await pushAllNow();
@@ -699,11 +745,12 @@ async function flushPending(): Promise<number> {
     }
   } finally {
     flushing = false;
+    lastPushAt = Date.now();
   }
   return pushed;
 }
 
-export async function fullSync(options?: { push?: boolean }): Promise<{ pulled: string[]; pushed: number }> {
+export async function fullSync(options?: { push?: boolean; tables?: Set<string> }): Promise<{ pulled: string[]; pushed: number }> {
   const pulled: string[] = [];
   let pushed = 0;
   if (flushing || isPulling) return { pulled, pushed };
@@ -715,23 +762,24 @@ export async function fullSync(options?: { push?: boolean }): Promise<{ pulled: 
       if (dirty) return { pulled, pushed };
     }
 
+    const want = (name: string) => !options?.tables || options.tables.has(name);
     isPulling = true;
     try {
-      await pullCategories(); pulled.push('categories');
-      await pullUsers(); pulled.push('users');
-      await pullUnits(); pulled.push('units');
-      await pullProducts(); pulled.push('products');
-      await pullSuppliers(); pulled.push('suppliers');
-      await pullCustomers(); pulled.push('customers');
-      await pullStockBatches(); pulled.push('stock_batches');
-      await pullStockMovements(); pulled.push('stock_movements');
-      await pullSales(); pulled.push('sales');
-      await pullReceipts(); pulled.push('receipts');
+      if (want('categories')) { await pullCategories(); pulled.push('categories'); }
+      if (want('users')) { await pullUsers(); pulled.push('users'); }
+      if (want('units')) { await pullUnits(); pulled.push('units'); }
+      if (want('products')) { await pullProducts(); pulled.push('products'); }
+      if (want('suppliers')) { await pullSuppliers(); pulled.push('suppliers'); }
+      if (want('customers')) { await pullCustomers(); pulled.push('customers'); }
+      if (want('stock_batches')) { await pullStockBatches(); pulled.push('stock_batches'); }
+      if (want('stock_movements')) { await pullStockMovements(); pulled.push('stock_movements'); }
+      if (want('sales')) { await pullSales(); pulled.push('sales'); }
+      if (want('receipts')) { await pullReceipts(); pulled.push('receipts'); }
     } finally {
       isPulling = false;
     }
 
-    await repairMissingStock();
+    if (!options?.tables) await repairMissingStock();
     window.dispatchEvent(new CustomEvent('serbabaking:synced'));
   } catch (err) {
     isPulling = false;
@@ -750,20 +798,35 @@ const REALTIME_TABLES = [
   'receipts', 'receipt_items', 'stock_batches', 'stock_movements', 'sales', 'sale_items', 'settings',
 ];
 
+const TABLE_TO_PULL: Record<string, string> = {
+  categories: 'categories', units: 'units', products: 'products', product_barcodes: 'products',
+  product_units: 'products', suppliers: 'suppliers', receipts: 'receipts', receipt_items: 'receipts',
+  stock_batches: 'stock_batches', stock_movements: 'stock_movements', sales: 'sales', sale_items: 'sales',
+  settings: 'users',
+};
+
 export function subscribeRealtime(onUpdate?: () => void): () => void {
   const supabase = getSupabase();
   let timer: number | undefined;
-  const refresh = () => {
+  const pending = new Set<string>();
+  const refresh = (table: string) => {
+    // Abaikan gema dari data yang baru dikirim perangkat ini sendiri
+    if (Date.now() - lastPushAt < 2500) return;
+    const group = TABLE_TO_PULL[table];
+    if (group) pending.add(group);
     window.clearTimeout(timer);
     timer = window.setTimeout(async () => {
-      await fullSync();
+      const tables = new Set(pending);
+      pending.clear();
+      if (tables.size === 0) return;
+      await fullSync({ tables });
       onUpdate?.();
-    }, 300);
+    }, 600);
   };
 
   const channel = supabase.channel('db-realtime-sync');
   for (const table of REALTIME_TABLES) {
-    channel.on('postgres_changes', { event: '*', schema: 'public', table }, refresh);
+    channel.on('postgres_changes', { event: '*', schema: 'public', table }, () => refresh(table));
   }
   channel.subscribe();
 

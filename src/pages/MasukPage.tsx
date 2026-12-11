@@ -260,7 +260,7 @@ export function MasukPage({ user }: MasukPageProps) {
                   <div class="min-w-0">
                     <div class="flex items-center gap-1.5 flex-wrap mb-1">
                       <span class="text-[10px] font-bold uppercase tracking-wide bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-full">
-                        {receipt.note === 'Produk baru & stok awal' ? 'Produk Baru' : 'Stok Masuk'}
+                        {receipt.note.includes('Produk baru') ? 'Produk Baru' : 'Stok Masuk'}
                       </span>
                       {category && (
                         <span class="text-[10px] font-semibold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-full">

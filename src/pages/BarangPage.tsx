@@ -243,6 +243,10 @@ export function BarangPage({ user, adminMode = false }: BarangPageProps) {
     if (!canCrud) return;
     if (!confirm(`Hapus produk "${p.name}" dari daftar barang aktif?`)) return;
     await db.products.update(p.id, { active: false, updated_at: new Date().toISOString(), updated_by: user.id });
+    const oldBarcodes = await db.product_barcodes.where('product_id').equals(p.id).toArray();
+    for (const bc of oldBarcodes) {
+      await db.product_barcodes.delete(bc.id);
+    }
     await logAudit({
       userId: user.id,
       action: 'hapus',

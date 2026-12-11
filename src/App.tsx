@@ -127,7 +127,7 @@ export function App() {
 
     const timer = window.setInterval(() => {
       if (navigator.onLine) fullSync().catch(() => {});
-    }, 5000);
+    }, 30000);
 
     const onVisible = () => {
       if (document.visibilityState === 'visible' && navigator.onLine) {
@@ -173,9 +173,6 @@ export function App() {
   const selectTab = (next: NavTab) => {
     setTab(next);
     setDrawerOpen(false);
-    if (navigator.onLine) {
-      fullSync().catch(() => {});
-    }
   };
 
   return (

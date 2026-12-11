@@ -84,7 +84,7 @@ export interface ScanGateResult {
 
 interface ScanGateProps {
   /** dipanggil setelah konfirmasi — baik produk lama maupun baru */
-  onConfirm: (result: ScanGateResult) => void;
+  onConfirm: (result: ScanGateResult) => void | Promise<void>;
   showOwnerPrice?: boolean;
   userId?: string;
 }
@@ -141,20 +141,30 @@ export function ScanGate({ onConfirm, showOwnerPrice = false, userId }: ScanGate
   const [newExpiry, setNewExpiry] = useState('');
   const [newBatchNo, setNewBatchNo] = useState('');
   const [mergeTarget, setMergeTarget] = useState<Product | null>(null);
+  const [savingNew, setSavingNew] = useState(false);
+  const [saveError, setSaveError] = useState('');
 
   const nameInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    Promise.all([
-      db.products.filter((x) => x.active).toArray(),
-      db.product_units.toArray(),
-      db.categories.toArray(),
-      db.units.toArray(),
-      db.suppliers.orderBy('name').toArray(),
-    ]).then(([p, pu, c, u, s]) => {
-      setProducts(p); setProductUnits(pu); setCategories(c); setUnits(u); setSuppliers(s);
-      setNewCatId(c[0]?.id ?? '');
-    });
+    const loadMeta = () => {
+      Promise.all([
+        db.products.filter((x) => x.active).toArray(),
+        db.product_units.toArray(),
+        db.categories.toArray(),
+        db.units.toArray(),
+        db.suppliers.orderBy('name').toArray(),
+      ]).then(([p, pu, c, u, s]) => {
+        setProducts(p); setProductUnits(pu); setCategories(c); setUnits(u); setSuppliers(s);
+        setNewCatId((prev) => (prev && c.some((cat) => cat.id === prev) ? prev : (c[0]?.id ?? '')));
+        if (s.length === 1) {
+          setSelectedSupplierId((prev) => prev || s[0].id);
+        }
+      });
+    };
+    loadMeta();
+    window.addEventListener('serbabaking:synced', loadMeta);
+    return () => window.removeEventListener('serbabaking:synced', loadMeta);
   }, []);
 
   const unitMap = new Map(units.map((u) => [u.id, u]));
@@ -176,11 +186,36 @@ export function ScanGate({ onConfirm, showOwnerPrice = false, userId }: ScanGate
     return nu;
   }
 
+  // Hapus barcode lama (mis. dari produk yang sudah dihapus) sebelum menyimpan barcode baru
+  async function replaceOrPutBarcode(
+    barcodeValue: string,
+    productId: string,
+    unitId: string,
+    qtyPerScan: number
+  ): Promise<ProductBarcode> {
+    const existing = await db.product_barcodes.where('barcode').equals(barcodeValue).toArray();
+    for (const old of existing) {
+      await db.product_barcodes.delete(old.id);
+    }
+    const entry: ProductBarcode = {
+      id: newId(),
+      product_id: productId,
+      barcode: barcodeValue,
+      unit_id: unitId,
+      qty_per_scan: qtyPerScan,
+    };
+    await db.product_barcodes.put(entry);
+    return entry;
+  }
+
   // ── Saat barcode di-scan ──────────────────────────────────────────────────
 
   const handleScan = async (rawCode: string) => {
     const code = rawCode.trim();
     if (!code) return;
+    setShowScanner(false);
+    setSaveError('');
+    setSavingNew(false);
     setScannedCode(code);
 
     // Cari barcode langsung di Dexie agar selalu sinkron (termasuk barcode satuan/dus yang baru disimpan)
@@ -257,13 +292,13 @@ export function ScanGate({ onConfirm, showOwnerPrice = false, userId }: ScanGate
 
   // ── Konfirmasi produk dikenal ─────────────────────────────────────────────
 
-  const handleConfirmKnown = () => {
+  const handleConfirmKnown = async () => {
     if (!foundProduct) return;
     const enteredBuy = parseRibuan(buyPrice);
     const buyPriceUnit = foundFactor > 1
       ? (enteredBuy > 0 ? Math.round(enteredBuy / foundFactor) : foundProduct.buy_price_last)
       : (enteredBuy || foundProduct.buy_price_last || 0);
-    onConfirm({
+    await onConfirm({
       product: foundProduct,
       barcode: scannedCode,
       unitId: foundUnit?.id ?? foundProduct.base_unit_id,
@@ -275,6 +310,7 @@ export function ScanGate({ onConfirm, showOwnerPrice = false, userId }: ScanGate
       batchNo,
       expiryDate,
       isNew: false,
+      location,
     });
     setStep('scan');
   };
@@ -282,147 +318,152 @@ export function ScanGate({ onConfirm, showOwnerPrice = false, userId }: ScanGate
   // ── Daftarkan produk baru + konfirmasi ────────────────────────────────────
 
   const handleSaveNewProduct = async (skipPriceCheck = false) => {
-    if (!newName.trim() || !newCatId) return;
-
-    const qtyNum = Math.max(0.001, parseFloat(newQty) || 1);
-    const totalNotaNum = parseRibuan(totalBuyInput);
-
-    let factor = 1;
-    let baseUnitName = packagingKeyToUnitName(newBaseUnitKey);
-    let pkgUnitName = baseUnitName;
-    let needsBulk = false;
-    let buyPricePerPack = 0;
-    let buyPricePerUnit = 0;
-    let sellPricePerPack = 0;
-    let sellPricePerUnit = 0;
-
-    if (productType === 'satuan') {
-      factor = 1;
-      baseUnitName = packagingKeyToUnitName(newBaseUnitKey);
-      pkgUnitName = baseUnitName;
-      needsBulk = false;
-      buyPricePerUnit = buyPriceMode === 'total'
-        ? (qtyNum > 0 ? Math.round(totalNotaNum / qtyNum) : 0)
-        : parseRibuan(newBuyPriceUnit);
-      sellPricePerUnit = parseRibuan(newSellPriceUnit);
-    } else if (productType === 'dus') {
-      const packOpt = PACKAGING_OPTIONS.find((p) => p.key === newPackagingKey) ?? PACKAGING_OPTIONS[5];
-      factor = Math.max(1, parseFloat(newFactor) || 1);
-      baseUnitName = packagingKeyToUnitName(newBaseUnitKey);
-      pkgUnitName = packagingKeyToUnitName(packOpt.key);
-      needsBulk = factor > 1;
-      buyPricePerPack = buyPriceMode === 'total'
-        ? (qtyNum > 0 ? Math.round(totalNotaNum / qtyNum) : 0)
-        : parseRibuan(newBuyPricePack);
-      buyPricePerUnit = parseRibuan(newBuyPriceUnit) || (factor > 0 ? Math.round(buyPricePerPack / factor) : buyPricePerPack);
-      sellPricePerPack = parseRibuan(newSellPricePack);
-      sellPricePerUnit = parseRibuan(newSellPriceUnit);
-    } else {
-      // Curah / Timbangan (Karung/Kg/Liter -> gram/ml)
-      const kgOrLPerPack = newPackagingKey === 'karung' ? Math.max(0.1, parseFloat(curahKgPerPack) || 50) : 1;
-      factor = Math.round(kgOrLPerPack * 1000);
-      baseUnitName = curahBaseType;
-      pkgUnitName = newPackagingKey === 'karung' ? 'karung' : (curahBaseType === 'ml' ? 'liter' : 'kg');
-      needsBulk = true;
-      buyPricePerPack = buyPriceMode === 'total'
-        ? (qtyNum > 0 ? Math.round(totalNotaNum / qtyNum) : 0)
-        : parseRibuan(newBuyPricePack);
-      buyPricePerUnit = factor > 0 ? Math.round(buyPricePerPack / factor) : 0;
-      sellPricePerPack = parseRibuan(newSellPricePack);
-      // User inputs Harga Jual per 1 Kg / 1 Liter in newSellPriceUnit -> convert to per gram/ml
-      const sellPerKgOrL = parseRibuan(newSellPriceUnit);
-      sellPricePerUnit = sellPerKgOrL > 0 ? Math.round(sellPerKgOrL / 1000) : 0;
-    }
-
-    const baseUnit = await getOrCreateUnit(baseUnitName);
-    const pkgUnit = needsBulk ? await getOrCreateUnit(pkgUnitName) : baseUnit;
-
-    const sku = 'SBM-' + Date.now().toString().slice(-6);
-    const productId = newId();
-
-    // Aturan harga: tidak boleh menjual di bawah harga beli (kecuali Atur Nanti)
-    if (!skipPriceCheck && needsBulk && buyPricePerPack > 0 && sellPricePerPack > 0 && sellPricePerPack < buyPricePerPack) {
+    if (savingNew) return;
+    setSaveError('');
+    if (!newName.trim()) {
+      setSaveError('Nama barang wajib diisi.');
       return;
     }
-    if (!skipPriceCheck && buyPricePerUnit > 0 && sellPricePerUnit > 0 && sellPricePerUnit < buyPricePerUnit) {
+    if (!newCatId) {
+      setSaveError('Kategori barang belum dipilih.');
       return;
     }
 
-    const nowIso = new Date().toISOString();
-    const product: Product = {
-      id: productId,
-      sku,
-      name: newName.trim(),
-      category_id: newCatId,
-      brand: '',
-      base_unit_id: baseUnit.id,
-      buy_price_last: buyPricePerUnit,
-      sell_price: sellPricePerUnit,
-      wholesale_price: 0,
-      min_stock: parseFloat(newMinStock) || 5,
-      track_expiry: true,
-      active: true,
-      photo_url: '',
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: userId,
-    };
+    setSavingNew(true);
+    try {
+      const qtyNum = Math.max(0.001, parseFloat(newQty) || 1);
+      const totalNotaNum = parseRibuan(totalBuyInput);
 
-    // 1. Simpan barcode utama yang di-scan (bisa dus atau satuan)
-    const primaryBarcode: ProductBarcode = {
-      id: newId(),
-      product_id: productId,
-      barcode: scannedCode,
-      unit_id: pkgUnit.id,
-      qty_per_scan: factor,
-    };
+      let factor = 1;
+      let baseUnitName = packagingKeyToUnitName(newBaseUnitKey);
+      let pkgUnitName = baseUnitName;
+      let needsBulk = false;
+      let buyPricePerPack = 0;
+      let buyPricePerUnit = 0;
+      let sellPricePerPack = 0;
+      let sellPricePerUnit = 0;
 
-    await db.products.put(product);
-    await db.product_barcodes.put(primaryBarcode);
+      if (productType === 'satuan') {
+        factor = 1;
+        baseUnitName = packagingKeyToUnitName(newBaseUnitKey);
+        pkgUnitName = baseUnitName;
+        needsBulk = false;
+        buyPricePerUnit = buyPriceMode === 'total'
+          ? (qtyNum > 0 ? Math.round(totalNotaNum / qtyNum) : 0)
+          : parseRibuan(newBuyPriceUnit);
+        sellPricePerUnit = parseRibuan(newSellPriceUnit);
+      } else if (productType === 'dus') {
+        const packOpt = PACKAGING_OPTIONS.find((p) => p.key === newPackagingKey) ?? PACKAGING_OPTIONS[5];
+        factor = Math.max(1, parseFloat(newFactor) || 1);
+        baseUnitName = packagingKeyToUnitName(newBaseUnitKey);
+        pkgUnitName = packagingKeyToUnitName(packOpt.key);
+        needsBulk = factor > 1;
+        buyPricePerPack = buyPriceMode === 'total'
+          ? (qtyNum > 0 ? Math.round(totalNotaNum / qtyNum) : 0)
+          : parseRibuan(newBuyPricePack);
+        buyPricePerUnit = parseRibuan(newBuyPriceUnit) || (factor > 0 ? Math.round(buyPricePerPack / factor) : buyPricePerPack);
+        sellPricePerPack = parseRibuan(newSellPricePack);
+        sellPricePerUnit = parseRibuan(newSellPriceUnit);
+      } else {
+        // Curah / Timbangan (Karung/Kg/Liter -> gram/ml)
+        const kgOrLPerPack = newPackagingKey === 'karung' ? Math.max(0.1, parseFloat(curahKgPerPack) || 50) : 1;
+        factor = Math.round(kgOrLPerPack * 1000);
+        baseUnitName = curahBaseType;
+        pkgUnitName = newPackagingKey === 'karung' ? 'karung' : (curahBaseType === 'ml' ? 'liter' : 'kg');
+        needsBulk = true;
+        buyPricePerPack = buyPriceMode === 'total'
+          ? (qtyNum > 0 ? Math.round(totalNotaNum / qtyNum) : 0)
+          : parseRibuan(newBuyPricePack);
+        buyPricePerUnit = factor > 0 ? Math.round(buyPricePerPack / factor) : 0;
+        sellPricePerPack = parseRibuan(newSellPricePack);
+        // User inputs Harga Jual per 1 Kg / 1 Liter in newSellPriceUnit -> convert to per gram/ml
+        const sellPerKgOrL = parseRibuan(newSellPriceUnit);
+        sellPricePerUnit = sellPerKgOrL > 0 ? Math.round(sellPerKgOrL / 1000) : 0;
+      }
 
-    const newBarcodesToAdd = [primaryBarcode];
+      // Aturan harga: tidak boleh menjual di bawah harga beli (kecuali Atur Nanti)
+      if (!skipPriceCheck && needsBulk && buyPricePerPack > 0 && sellPricePerPack > 0 && sellPricePerPack < buyPricePerPack) {
+        setSaveError('Harga jual kemasan tidak boleh di bawah harga beli.');
+        return;
+      }
+      if (!skipPriceCheck && buyPricePerUnit > 0 && sellPricePerUnit > 0 && sellPricePerUnit < buyPricePerUnit) {
+        setSaveError('Harga jual satuan tidak boleh di bawah HPP/beli.');
+        return;
+      }
 
-    // 2. Jika kemasan besar dan diinput barcode satuan, simpan juga barcode satuannya!
-    if (needsBulk && newUnitBarcode.trim() && newUnitBarcode.trim() !== scannedCode) {
-      const unitBarcode: ProductBarcode = {
-        id: newId(),
-        product_id: productId,
-        barcode: newUnitBarcode.trim(),
-        unit_id: baseUnit.id,
-        qty_per_scan: 1,
+      const baseUnit = await getOrCreateUnit(baseUnitName);
+      const pkgUnit = needsBulk ? await getOrCreateUnit(pkgUnitName) : baseUnit;
+
+      const sku = 'SBM-' + Date.now().toString().slice(-6);
+      const productId = newId();
+
+      const nowIso = new Date().toISOString();
+      const product: Product = {
+        id: productId,
+        sku,
+        name: newName.trim(),
+        category_id: newCatId,
+        brand: '',
+        base_unit_id: baseUnit.id,
+        buy_price_last: buyPricePerUnit,
+        sell_price: sellPricePerUnit,
+        wholesale_price: 0,
+        min_stock: parseFloat(newMinStock) || 5,
+        track_expiry: true,
+        active: true,
+        photo_url: '',
+        created_at: nowIso,
+        updated_at: nowIso,
+        updated_by: userId,
       };
-      await db.product_barcodes.put(unitBarcode);
-      newBarcodesToAdd.push(unitBarcode);
-    }
 
-    // 3. Daftarkan product_unit kemasan besar dengan faktor konversi & harga kemasan
-    if (pkgUnit.id !== baseUnit.id) {
-      await db.product_units.put({
-        id: newId(),
-        product_id: productId,
-        unit_id: pkgUnit.id,
-        factor_to_base: factor,
-        buy_price: buyPricePerPack,
-        sell_price: sellPricePerPack,
+      await db.products.put(product);
+
+      // 1. Simpan barcode utama yang di-scan (timpa jika barcode lama berasal dari produk non-aktif)
+      await replaceOrPutBarcode(scannedCode, productId, pkgUnit.id, factor);
+
+      // 2. Jika kemasan besar dan diinput barcode satuan, simpan juga barcode satuannya!
+      if (needsBulk && newUnitBarcode.trim() && newUnitBarcode.trim() !== scannedCode) {
+        await replaceOrPutBarcode(newUnitBarcode.trim(), productId, baseUnit.id, 1);
+      }
+
+      // 3. Daftarkan product_unit kemasan besar dengan faktor konversi & harga kemasan
+      if (pkgUnit.id !== baseUnit.id) {
+        const pu: ProductUnit = {
+          id: newId(),
+          product_id: productId,
+          unit_id: pkgUnit.id,
+          factor_to_base: factor,
+          buy_price: buyPricePerPack,
+          sell_price: sellPricePerPack,
+        };
+        await db.product_units.put(pu);
+        setProductUnits((prev) => [...prev, pu]);
+      }
+
+      setProducts((prev) => [...prev, product]);
+
+      await onConfirm({
+        product,
+        barcode: scannedCode,
+        unitId: pkgUnit.id,
+        factorToBase: factor,
+        qty: qtyNum,
+        buyPrice: buyPricePerUnit,
+        buyPricePack: needsBulk ? buyPricePerPack : undefined,
+        sellPricePack: needsBulk ? sellPricePerPack : undefined,
+        batchNo: newBatchNo,
+        expiryDate: newExpiry,
+        isNew: true,
+        supplierId: selectedSupplierId || undefined,
+        location,
       });
+      setStep('scan');
+    } catch (err) {
+      setSaveError((err as Error)?.message || 'Gagal menyimpan produk baru. Coba lagi.');
+    } finally {
+      setSavingNew(false);
     }
-
-    setProducts((prev) => [...prev, product]);
-
-    onConfirm({
-      product,
-      barcode: scannedCode,
-      unitId: pkgUnit.id,
-      factorToBase: factor,
-      qty: qtyNum,
-      buyPrice: buyPricePerUnit,
-      buyPricePack: needsBulk ? buyPricePerPack : undefined,
-      sellPricePack: needsBulk ? sellPricePerPack : undefined,
-      batchNo: newBatchNo,
-      expiryDate: newExpiry,
-      isNew: true,
-    });
-    setStep('scan');
   };
 
   // ── Gabung barcode ke produk lama ─────────────────────────────────────────
@@ -435,23 +476,27 @@ export function ScanGate({ onConfirm, showOwnerPrice = false, userId }: ScanGate
     const pkgUnitName = packOpt.needsConversion ? packagingKeyToUnitName(newPackagingKey) : baseUnit?.name ?? 'pcs';
     const pkgUnit = packOpt.needsConversion ? await getOrCreateUnit(pkgUnitName) : baseUnit;
 
-    const barcode: ProductBarcode = {
-      id: newId(),
-      product_id: mergeTarget.id,
-      barcode: scannedCode,
-      unit_id: pkgUnit?.id ?? mergeTarget.base_unit_id,
-      qty_per_scan: factor,
-    };
-    await db.product_barcodes.put(barcode);
+    await replaceOrPutBarcode(
+      scannedCode,
+      mergeTarget.id,
+      pkgUnit?.id ?? mergeTarget.base_unit_id,
+      factor
+    );
     if (pkgUnit && pkgUnit.id !== mergeTarget.base_unit_id) {
+      const existingPu = await db.product_units
+        .where('product_id').equals(mergeTarget.id)
+        .filter((u) => u.unit_id === pkgUnit.id)
+        .first();
       await db.product_units.put({
-        id: newId(),
+        id: existingPu?.id ?? newId(),
         product_id: mergeTarget.id,
         unit_id: pkgUnit.id,
         factor_to_base: factor,
+        buy_price: existingPu?.buy_price,
+        sell_price: existingPu?.sell_price,
       });
     }
-    onConfirm({
+    await onConfirm({
       product: mergeTarget,
       barcode: scannedCode,
       unitId: pkgUnit?.id ?? mergeTarget.base_unit_id,
@@ -461,6 +506,8 @@ export function ScanGate({ onConfirm, showOwnerPrice = false, userId }: ScanGate
       batchNo: newBatchNo,
       expiryDate: newExpiry,
       isNew: false,
+      supplierId: selectedSupplierId || undefined,
+      location,
     });
     setStep('scan');
   };
@@ -1373,24 +1420,36 @@ export function ScanGate({ onConfirm, showOwnerPrice = false, userId }: ScanGate
           </div>
         </details>
 
+        {saveError && (
+          <div class="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-700">
+            {saveError}
+          </div>
+        )}
+
+        {(!newName.trim() || !newCatId || (suppliers.length > 0 && !selectedSupplierId)) && (
+          <div class="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+            Lengkapi {!newName.trim() ? 'Nama Barang' : !newCatId ? 'Kategori' : 'Supplier'} terlebih dahulu agar bisa disimpan.
+          </div>
+        )}
+
         <div class="flex gap-2">
-          <button type="button" class={btnSecondary} onClick={() => setStep('scan')}>Batal</button>
+          <button type="button" class={btnSecondary} disabled={savingNew} onClick={() => setStep('scan')}>Batal</button>
           <button
             type="button"
             class="h-[52px] px-3.5 rounded-2xl border border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold text-xs transition active:scale-[0.98] whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-            disabled={!newName.trim() || !newCatId || (suppliers.length > 0 && !selectedSupplierId)}
+            disabled={savingNew || !newName.trim() || !newCatId || (suppliers.length > 0 && !selectedSupplierId)}
             onClick={() => handleSaveNewProduct(true)}
           >
-            Atur Nanti
+            {savingNew ? 'Menyimpan...' : 'Atur Nanti'}
           </button>
           <button
             type="button"
             class={btnSubmit}
             style={{ background: 'linear-gradient(135deg,#92400e,#b45309)' }}
-            disabled={!newName.trim() || !newCatId || (suppliers.length > 0 && !selectedSupplierId) || hasPriceError}
+            disabled={savingNew || !newName.trim() || !newCatId || (suppliers.length > 0 && !selectedSupplierId) || hasPriceError}
             onClick={() => handleSaveNewProduct(false)}
           >
-            Simpan
+            {savingNew ? 'Menyimpan...' : 'Simpan'}
           </button>
         </div>
       </div>

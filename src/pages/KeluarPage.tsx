@@ -77,6 +77,9 @@ export function KeluarPage({ user }: KeluarPageProps) {
   // Karyawan & Divisi dari Presensi
   const [karyawanList, setKaryawanList] = useState<KaryawanPresensi[]>([]);
   const [takerName, setTakerName] = useState('');
+  const [showKaryawanList, setShowKaryawanList] = useState(false);
+  const [onlineStores, setOnlineStores] = useState<Array<{ id: string; name: string; active: boolean }>>([]);
+  const [selectedOnlineStore, setSelectedOnlineStore] = useState('');
   const [divisionName, setDivisionName] = useState('');
 
   // Waktu pengambilan: Hari ini (auto) atau Tanggal lain (susulan)
@@ -117,6 +120,28 @@ export function KeluarPage({ user }: KeluarPageProps) {
       .filter((m) => m.ref_type === 'keluar' || (m.type === 'out' && m.qty_base < 0))
       .sort((a, bMov) => new Date(bMov.created_at).getTime() - new Date(a.created_at).getTime());
     setHistoryMovs(outgoing);
+
+    // Muat daftar toko online aktif dari pengaturan Kelola Jualan Online
+    const storeSetting = await db.settings.get('online_stores');
+    let parsedStores: Array<{ id: string; name: string; active: boolean }> = [
+      { id: 'store-shopee', name: 'Shopee', active: true },
+      { id: 'store-tokopedia', name: 'Tokopedia', active: true },
+      { id: 'store-tiktok', name: 'TikTok Shop', active: true },
+      { id: 'store-whatsapp', name: 'WhatsApp', active: true },
+    ];
+    if (storeSetting?.value) {
+      try {
+        const arr = JSON.parse(storeSetting.value);
+        if (Array.isArray(arr)) parsedStores = arr;
+      } catch {
+        // pakai default
+      }
+    }
+    const activeStores = parsedStores.filter((st) => st.active);
+    setOnlineStores(activeStores);
+    setSelectedOnlineStore((prev) =>
+      prev && activeStores.some((st) => st.name === prev) ? prev : (activeStores[0]?.name ?? '')
+    );
   };
 
   useEffect(() => {
@@ -246,7 +271,13 @@ export function KeluarPage({ user }: KeluarPageProps) {
       setFeedback({ type: 'error', message: 'Pilih atau ketik nama karyawan yang mengambil barang.' });
       return;
     }
-    if (!divisionName.trim()) {
+    const effectiveDivision =
+      keluarMode === 'online' ? `Online: ${selectedOnlineStore}` : divisionName.trim();
+    if (keluarMode === 'online' && !selectedOnlineStore) {
+      setFeedback({ type: 'error', message: 'Pilih toko online terlebih dahulu.' });
+      return;
+    }
+    if (keluarMode === 'gudang' && !divisionName.trim()) {
       setFeedback({ type: 'error', message: 'Pilih atau isi nama divisi.' });
       return;
     }
@@ -276,7 +307,7 @@ export function KeluarPage({ user }: KeluarPageProps) {
     try {
       await recordOutgoing({
         takerName: takerName.trim(),
-        divisionName: divisionName.trim(),
+        divisionName: effectiveDivision,
         takenAt: takenAtIso,
         note: note.trim(),
         userId: user.id,
@@ -293,7 +324,7 @@ export function KeluarPage({ user }: KeluarPageProps) {
       playBeep('success');
       setFeedback({
         type: 'success',
-        message: `Barang keluar untuk ${takerName.trim()} (${divisionName.trim()}) berhasil dicatat.`,
+        message: `Barang keluar untuk ${takerName.trim()} (${effectiveDivision}) berhasil dicatat.`,
       });
       setCart([]);
       setNote('');
@@ -363,70 +394,127 @@ export function KeluarPage({ user }: KeluarPageProps) {
           }`}
         >
           <span>Penjualan Online</span>
-          <span class="text-[9px] px-1.5 py-0.5 rounded-full bg-stone-100 text-stone-500">Nanti</span>
         </button>
       </div>
 
-      {keluarMode === 'online' ? (
-        <div class="bg-white rounded-2xl border border-stone-100 shadow-sm p-8 text-center space-y-2">
-          <div class="text-sm font-bold text-stone-800">Menu Penjualan Online</div>
-          <p class="text-xs text-stone-500">
-            Pengembangan pencatatan penjualan online (Shopee / Tokopedia / TikTok / WA) akan ditambahkan di tahap berikutnya.
-          </p>
-        </div>
-      ) : (
-        <>
-      {/* Form Pengambil, Divisi, Waktu, Cari/Scan & Daftar Barang Keluar */}
+      {/* Form Pengambil, Divisi / Toko Online, Waktu, Cari/Scan & Daftar Barang Keluar */}
       <form onSubmit={handleSubmit} class="bg-white rounded-2xl border border-stone-100 shadow-[0_1px_3px_rgba(0,0,0,0.05)] p-4 space-y-3.5">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
+          <div class="relative">
             <div class="flex items-center justify-between mb-1">
               <label class="block text-xs font-bold text-stone-600">
                 Diambil Oleh (Karyawan) <span class="text-rose-500">*</span>
               </label>
               <button
                 type="button"
-                onClick={() => handleTakerInput(user.name)}
+                onClick={() => { handleTakerInput(user.name); setShowKaryawanList(false); }}
                 class="text-[11px] font-bold text-amber-800 hover:underline cursor-pointer"
               >
                 Pakai Akun Saya
               </button>
             </div>
-            <input
-              type="text"
-              list="keluar-karyawan-list"
-              value={takerName}
-              onInput={(e) => handleTakerInput((e.target as HTMLInputElement).value)}
-              placeholder="Ketik / pilih nama karyawan..."
-              class="w-full min-h-[42px] px-3 rounded-xl bg-stone-50 border border-stone-200 text-sm font-semibold text-stone-900 focus:bg-white focus:outline-none focus:border-amber-600"
-            />
-            <datalist id="keluar-karyawan-list">
-              {karyawanList.map((k) => (
-                <option key={k.id} value={k.name}>
-                  {k.divisionName ? `${k.name} — ${k.divisionName}` : k.name}
-                </option>
-              ))}
-            </datalist>
+            <div class="relative">
+              <input
+                type="text"
+                value={takerName}
+                onFocus={() => setShowKaryawanList(true)}
+                onClick={() => setShowKaryawanList(true)}
+                onBlur={() => setTimeout(() => setShowKaryawanList(false), 180)}
+                onInput={(e) => {
+                  handleTakerInput((e.target as HTMLInputElement).value);
+                  setShowKaryawanList(true);
+                }}
+                placeholder="Ketik / pilih nama karyawan..."
+                autoComplete="off"
+                class="w-full min-h-[42px] pl-3 pr-9 rounded-xl bg-stone-50 border border-stone-200 text-sm font-semibold text-stone-900 focus:bg-white focus:outline-none focus:border-amber-600"
+              />
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label="Buka daftar karyawan"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  setShowKaryawanList((v) => !v);
+                }}
+                class="absolute right-2.5 top-1/2 -translate-y-1/2 text-stone-400 p-1 cursor-pointer"
+              >
+                <svg class="w-4 h-4" viewBox="0 0 20 20" fill="currentColor">
+                  <path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd" />
+                </svg>
+              </button>
+            </div>
+            {showKaryawanList && karyawanList.length > 0 && (
+              <div class="absolute left-0 right-0 z-30 mt-1.5 max-h-56 overflow-y-auto overflow-x-hidden no-scrollbar rounded-2xl bg-white border border-stone-200/90 shadow-xl p-1.5 space-y-0.5">
+                {karyawanList
+                  .filter((k) => {
+                    const q = takerName.trim().toLowerCase();
+                    if (!q) return true;
+                    return k.name.toLowerCase().includes(q) || (k.divisionName ?? '').toLowerCase().includes(q);
+                  })
+                  .map((k) => (
+                    <button
+                      key={k.id}
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        handleTakerInput(k.name);
+                        setShowKaryawanList(false);
+                      }}
+                      class="w-full min-w-0 text-left px-3 py-2.5 rounded-xl hover:bg-amber-50 active:bg-amber-100 flex items-center justify-between gap-2 cursor-pointer transition"
+                    >
+                      <span class="text-sm font-semibold text-stone-900 truncate">{k.name}</span>
+                      {k.divisionName && (
+                        <span class="text-[11px] font-medium text-stone-500 bg-stone-100 px-2 py-0.5 rounded-full shrink-0 max-w-[45%] truncate">
+                          {k.divisionName}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+              </div>
+            )}
           </div>
 
-          <div>
-            <label class="block text-xs font-bold text-stone-600 mb-1">
-              Divisi <span class="text-rose-500">*</span>
-            </label>
-            <input
-              type="text"
-              list="keluar-divisi-list"
-              value={divisionName}
-              onInput={(e) => setDivisionName((e.target as HTMLInputElement).value)}
-              placeholder="Otomatis dari karyawan / ketik divisi..."
-              class="w-full min-h-[42px] px-3 rounded-xl bg-stone-50 border border-stone-200 text-sm font-semibold text-stone-900 focus:bg-white focus:outline-none focus:border-amber-600"
-            />
-            <datalist id="keluar-divisi-list">
-              {uniqueDivisions.map((d) => (
-                <option key={d} value={d} />
-              ))}
-            </datalist>
-          </div>
+          {keluarMode === 'online' ? (
+            <div>
+              <label class="block text-xs font-bold text-stone-600 mb-1">
+                Toko Online <span class="text-rose-500">*</span>
+              </label>
+              {onlineStores.length === 0 ? (
+                <div class="min-h-[42px] px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-800 flex items-center">
+                  Belum ada toko online aktif. Atur di menu Kelola Jualan Online.
+                </div>
+              ) : (
+                <select
+                  value={selectedOnlineStore}
+                  onChange={(e) => setSelectedOnlineStore((e.target as HTMLSelectElement).value)}
+                  class="w-full min-h-[42px] px-3 rounded-xl bg-stone-50 border border-stone-200 text-sm font-semibold text-stone-900 focus:bg-white focus:outline-none focus:border-amber-600"
+                >
+                  {onlineStores.map((s) => (
+                    <option key={s.id} value={s.name}>{s.name}</option>
+                  ))}
+                </select>
+              )}
+            </div>
+          ) : (
+            <div>
+              <label class="block text-xs font-bold text-stone-600 mb-1">
+                Divisi <span class="text-rose-500">*</span>
+              </label>
+              <input
+                type="text"
+                list="keluar-divisi-list"
+                value={divisionName}
+                onInput={(e) => setDivisionName((e.target as HTMLInputElement).value)}
+                placeholder="Otomatis dari karyawan / ketik divisi..."
+                class="w-full min-h-[42px] px-3 rounded-xl bg-stone-50 border border-stone-200 text-sm font-semibold text-stone-900 focus:bg-white focus:outline-none focus:border-amber-600"
+              />
+              <datalist id="keluar-divisi-list">
+                {uniqueDivisions.map((d) => (
+                  <option key={d} value={d} />
+                ))}
+              </datalist>
+            </div>
+          )}
         </div>
 
         {/* Pilihan Waktu: Hari Ini (Auto) vs Tanggal Lain (Susulan) */}
@@ -693,8 +781,6 @@ export function KeluarPage({ user }: KeluarPageProps) {
           </div>
         )}
       </div>
-      </>
-      )}
     </div>
   );
 }

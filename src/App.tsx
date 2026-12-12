@@ -90,6 +90,16 @@ export function App() {
     if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('serbabaking_active_tab', next);
   };
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [syncProblem, setSyncProblem] = useState<{ error: boolean; skipped: number } | null>(null);
+
+  useEffect(() => {
+    const onStatus = (e: Event) => {
+      const d = (e as CustomEvent).detail as { error: boolean; skipped: number };
+      setSyncProblem(d.error || d.skipped > 0 ? { error: d.error, skipped: d.skipped } : null);
+    };
+    window.addEventListener('serbabaking:sync-status', onStatus);
+    return () => window.removeEventListener('serbabaking:sync-status', onStatus);
+  }, []);
   const [online, setOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
 
   useEffect(() => {
@@ -239,6 +249,14 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {syncProblem && (
+        <div className="mx-4 mt-3 rounded-2xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-900 no-print">
+          {syncProblem.error
+            ? 'Sinkron ke server belum berhasil. Data tetap aman di perangkat ini dan dicoba lagi otomatis.'
+            : `${syncProblem.skipped} data tidak bisa dikirim ke server (sudah dicatat). Hubungi admin.`}
+        </div>
+      )}
 
       {/* Main Content */}
       <main className="flex-1 px-4 py-4 pb-24">

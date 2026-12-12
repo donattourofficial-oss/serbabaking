@@ -1,5 +1,5 @@
 const SUPABASE_URL = 'https://zmiegiaxbriqqfwwnrmd.supabase.co';
-const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InptaWVnaWF4YnJpcXFmd3ducm1kIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjQ1NzY4MTgsImV4cCI6MjA4MDE1MjgxOH0.1q91-J6372_3013347254659';
+const SUPABASE_ANON_KEY = 'sb_publishable_anJYibxHbxEXZU1dBbGkCw_w6MGrmCf';
 const SHEET_MASTER = 'Master Barang';
 const SHEET_MUTASI = 'Log Mutasi';
 const SHEET_STOK = 'Stok Gudang & Display';
@@ -10,6 +10,25 @@ function onOpen() {
     .addItem('1. Setup / Rapikan Semua Sheet', 'setupAllSheets')
     .addItem('2. Tarik Data Terbaru dari Aplikasi', 'syncFromSupabase')
     .addToUi();
+}
+
+// Dipanggil otomatis (realtime) oleh aplikasi setiap kali ada perubahan data
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(15000)) {
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, busy: true }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+  try {
+    syncFromSupabase();
+    return ContentService.createTextOutput(JSON.stringify({ ok: true }))
+      .setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: String(err) }))
+      .setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function setupAllSheets() {

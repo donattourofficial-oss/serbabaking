@@ -32,6 +32,20 @@ let pushHadError = false;
 let suppressTracking = 0;
 let lastPushAt = 0;
 const AUDIT_PUSHED_KEY = 'serbabaking_audit_pushed_at';
+let sheetsTimer: number | undefined;
+
+function notifyGoogleSheets(): void {
+  const url = import.meta.env.VITE_GSHEETS_WEBHOOK_URL as string | undefined;
+  if (!url || typeof window === 'undefined' || !navigator.onLine) return;
+  window.clearTimeout(sheetsTimer);
+  sheetsTimer = window.setTimeout(() => {
+    fetch(url, {
+      method: 'POST',
+      mode: 'no-cors',
+      body: JSON.stringify({ event: 'sync', ts: Date.now() }),
+    }).catch(() => {});
+  }, 1500);
+}
 let skippedRows: string[] = [];
 
 function emitSyncStatus(): void {
@@ -838,6 +852,7 @@ async function flushPending(): Promise<number> {
     if (!pushHadError && deletesOk) {
       if (dirtyVersion === versionAtStart) dirty = false;
       failCount = 0;
+      if (pushed > 0) notifyGoogleSheets();
     } else {
       // JANGAN pernah membuang data lokal yang belum terkirim: tetap 'dirty' dan coba lagi.
       failCount++;
